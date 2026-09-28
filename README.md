@@ -1,54 +1,97 @@
 # Quack-Troller 🎮
 
-A low-latency, full-featured virtual Bluetooth Low Energy (BLE HOGP) Gamepad for Android built with Jetpack Compose. It turns your Android device (e.g. Galaxy Z Fold 5) into a native hardware Bluetooth controller recognized directly by Linux, Windows, macOS, Android, and gaming consoles without requiring custom client software on the host.
+A low-latency, full-featured virtual **Dual-Mode Bluetooth Gamepad** (Classic HID + BLE HOGP) for Android built with Jetpack Compose. It turns your Android device (e.g. Samsung Galaxy Z Fold 5) into a native hardware controller recognized directly by Linux, Windows, macOS, Android, and gaming consoles without requiring any companion software or drivers on the host.
 
 ---
 
-## ✨ Features
+## ✨ Key Highlights & Architecture
 
-- **BLE HOGP (HID over GATT Profile)**:
-  - Implements genuine Human Interface Device Profile over Bluetooth Low Energy.
-  - **Device Information Service (`0x180A`)**: Spoofs Vendor ID `0x045E` (Microsoft) and Product ID `0x02FD` (Xbox Wireless Controller) with Manufacturer Name `"Microsoft"`.
-  - **Battery Service (`0x180F`)**: Battery Level reporting (`100%`).
-  - **HOGP Service (`0x1812`)**: HID Info, Gamepad Report Map, Control Point, Protocol Mode, and Input Report notifications (`0x2A4D`) with CCCD (`0x2902`) and Report Reference (`0x2908`).
-  - **Gamepad BLE Advertising**: Broadcasts with Appearance `0x03C4` (Gamepad) and `ADVERTISE_MODE_LOW_LATENCY` for instant recognition with a controller icon on host PCs.
-- **Xbox-Style Header Icon with 8-Bit Pixel Duck**:
-  - Centralized circular button reminiscent of the Xbox guide button.
-  - Features an authentic 8-bit retro pixel art duck.
-  - **Blinks** when discoverable / advertising.
-  - Clicking the duck or the refresh button re-triggers discoverability and BLE scanning.
-  - **Connected State & Auto-Dismiss**: When a host connects, the border transforms into a solid glowing green indicator for **1.5 seconds**, then automatically dismisses the dialog.
-- **Unified Merged Device List**:
-  - Single scrollable list merging **Paired Hosts** at the top and **Available Nearby** hosts at the bottom.
-- **Auto-Pair Accessibility Service**:
-  - Background accessibility service automatically handles and confirms OS Bluetooth pairing dialogs ("Pair", "Parear", "Conectar", OK) without interrupting gameplay.
-- **Automatic Bluetooth Renaming**:
-  - Automatically derives friendly model name (e.g. `Fold 5`) and sets Bluetooth name to `Xbox Gamepad` (or friendly identifier) during controller usage, restoring original name on shutdown.
-- **Complete Gamepad Controls**:
-  - **D-Pad (Directional Pad)**: Digital Forward (▲), Backward (▼), Left (◀), and Right (▶) inputs.
-  - **Dual Analog Thumbsticks**: Draggable left and right thumbsticks with deadzone normalization and clickable **L3** / **R3** stick clicks.
-  - **Face Buttons**: Colored action buttons (**A**, **B**, **X**, **Y**).
-  - **Shoulder Bumpers**: Digital **LB** and **RB**.
-  - **Trigger Controls**: Dedicated **LT** and **RT** triggers (dual-mode: digital button click + full analog brake/accelerator axis sweep).
-  - **System Buttons**: **SELECT**, **START**, and **MODE** (Home).
-- **Embedded Dev / Debug Mode HTTP REST API (Port 8080)**:
-  - Multi-threaded REST API over WiFi to query status, view logs, trigger discovery/advertising, and dispatch synthetic gamepad inputs.
+### Dual-Mode Controller: Classic HID (0x1124) + BLE HOGP (0x1812)
+Genuine wireless controllers (like the Xbox Wireless Controller Model 1708/1914) expose both **Classic Bluetooth HID** and **Bluetooth Low Energy (BLE) HOGP**:
+- **Classic Bluetooth HID (`BluetoothHidDevice`, Profile `0x1124`)**: Exposes the standard 8-byte Gamepad SDP descriptor over L2CAP (Control PSM `0x11`, Interrupt PSM `0x13`).
+- **BLE HOGP (`BluetoothGattServer`, Service `0x1812`)**: Exposes HID Information, Report Map, Protocol Mode, and Input Report characteristics (`0x2A4D`) with Client Characteristic Configuration Descriptors (CCCD `0x2902`).
+- **Multi-Transport Input Streaming**: All buttons, analog sticks, and triggers are dispatched simultaneously to whichever transport the host connects over.
+
+### Authentic Xbox Guide Button Interaction
+- **Centered Triad UI**: The header features `[Status Indicator Label]` — `[Quack Guide Button]` — `[Announced BT Name Label]` grouped tightly in the center, with the `Advanced` button positioned in the corner.
+- **8-Bit Retro Duck Icon**:
+  - **OFF / Disconnected**: Dimmed icon with no border (transparent). Low power mode.
+  - **Reconnecting (Single Tap)**: Pulsing **Blue Ring (~1.0 Hz)**. Actively initiates L2CAP HID connections to bonded hosts without prompts.
+  - **Pairing / Sync (Long Press)**: Fast-flashing **Yellow Ring (~3.5 Hz)**. Clears old bonds and opens discovery for new hosts.
+  - **Connected**: Glowing **Green Ring**. Automatically confirms connection on both host and device.
+
+### Complete Gamepad Controls
+- **D-Pad (Directional Pad)**: Digital Up (▲), Down (▼), Left (◀), and Right (▶).
+- **Dual Analog Thumbsticks**: Draggable left and right thumbsticks with deadzone normalization and clickable **L3** / **R3** stick clicks.
+- **Action Face Buttons**: Color-coded **A**, **B**, **X**, **Y**.
+- **Bumpers & Triggers**: Digital **LB** / **RB** bumpers, and dual-mode **LT** / **RT** triggers (digital button click + full analog brake/accelerator axis sweep).
+- **Menu Controls**: **SELECT**, **START**, and **HOME** (Mode).
+
+---
+
+## ⚠️ Caveats, Bluetooth Quirks & Workarounds
+
+### 1. The "Asymmetric Bond / Forget" Limbo Problem
+#### The Problem
+When you remove or unpair a Bluetooth device on one side (either clicking "Forget device" in Windows/Linux settings, or clearing bonds on the Android phone):
+- **Android retains or wipes keys independently**: If Android clears the bond, it deletes the Long-Term Encryption Key (LTK) from `/data/misc/bluetooth/bt_config.conf`.
+- **The PC still caches the old LTK**: The PC's Bluetooth stack (BlueZ on Linux or Windows BT stack) assumes the pairing is still valid.
+- **Silent Handshake Rejection**: When reconnecting, the PC attempts to re-encrypt the link using the old cached key. Android rejects this with a **GATT / SMP Authentication Failure**.
+- **Limbo State**: Because the PC thinks it is already bonded, it **never prompts the user with a new pairing PIN/dialog**. The connection sits in a half-open state: Linux may show `Connected: yes` for the phone's audio profile (`Gamepad - Fold 5 (AVRCP)`), but the controller HID profile remains unauthenticated, and no `/dev/input/js*` device node is created.
+
+#### The Workaround
+To perform a clean re-pair whenever a connection gets desynchronized:
+1. **On Android**: Long-press the Duck icon (Xbox Sync mode). A toast will confirm *"Pairing Sync: Cleared old bonds"*, and the duck ring will flash yellow rapidly.
+2. **On the Host PC (Linux / Windows)**:
+   - On Linux, remove the cached device record completely:
+     ```bash
+     bluetoothctl remove <PHONE_BLUETOOTH_MAC>
+     # Example: bluetoothctl remove CC:F8:26:F3:81:0F
+     ```
+   - On Windows: Go to **Settings > Bluetooth & devices**, find the controller, click the three dots, and select **Remove device**.
+3. **Re-pair Fresh**: Scan for new devices on the host PC. When prompted, confirm the passkey on both devices.
+
+---
+
+### 2. Classic Bluetooth vs BLE Profile Separation
+#### The Problem
+Modern smartphones possess a single physical Bluetooth controller with:
+- A **Public Classic MAC Address** (e.g. `CC:F8:26:F3:81:0F`)
+- A **Randomized / Resolvable Private BLE MAC Address** (e.g. `55:E7:63:32:E3:E9`)
+
+If an Android app only implements BLE HOGP (`0x1812`) and the user connects to the phone's preexisting Classic Bluetooth entry in their PC's device list, the PC connects via BR/EDR. BlueZ attaches Android's built-in media AVRCP profile and does not discover any joystick service because the BLE GATT profile is not registered on the Classic SDP record.
+
+#### The Solution (Implemented in Quack-Troller)
+Quack-Troller implements **Dual-Mode** (`BluetoothHidDevice` + `BluetoothGattServer`). It registers the SDP record for `0x1124` directly on the Android Classic Bluetooth stack. When connecting to either MAC address, Linux loads `hid-generic` and registers `/dev/input/js*`.
+
+---
+
+### 3. Active Reconnection (Zero-Prompt Quick Connect)
+#### The Problem
+Unlike PCs or game consoles which passively listen for controller connections, host operating systems do not continuously scan for idle BLE peripherals in the background to save host battery. Simply starting BLE advertising from the phone is often insufficient to trigger a reconnect if the host is idle.
+
+#### The Solution (Implemented in Quack-Troller)
+When you short-press the Duck icon (pulsing blue ring), Quack-Troller looks up your bonded host from Android's system storage and actively initiates outgoing connection handshakes over both transports:
+- `hidDevice.connect(bondedHost)`
+- `gattServer.connect(bondedHost, false)`
+
+This wakes up the host's HID driver and binds `/dev/input/js*` in **< 400ms** without requiring any user interaction or confirmation prompts on the host.
 
 ---
 
 ## 🚀 Installation & Deployment
 
 > [!IMPORTANT]
-> When installing the APK via ADB, **always pass the argument `--user 0`**. On modern Samsung devices (like Galaxy Z Fold 5 running One UI / Android 14+), omitting `--user 0` can lead to profile ambiguity or installation failures across user spaces.
+> When installing the APK via ADB, **always pass the argument `--user 0`**. On modern Samsung devices (like Galaxy Z Fold 5 running One UI 6+ / Android 14+), omitting `--user 0` can result in multi-user profile installation failures or missing system Bluetooth permissions.
 
-### Build and Install Command
+### Build and Install via ADB
 
 ```bash
 # 1. Build Debug APK
 JAVA_HOME=/usr/lib/jvm/java-21-openjdk ./gradlew assembleDebug
 
-# 2. Install on Device (ALWAYS use --user 0)
-adb -s <DEVICE_IP_OR_SERIAL> install --user 0 -r app/build/outputs/apk/debug/app-debug.apk
+# 2. Install on Device (ALWAYS specify --user 0)
+adb -s <DEVICE_SERIAL_OR_IP> install --user 0 -r app/build/outputs/apk/debug/app-debug.apk
 
 # Example:
 adb -s RFCW712NTZV install --user 0 -r app/build/outputs/apk/debug/app-debug.apk
@@ -59,74 +102,79 @@ adb -s RFCW712NTZV shell am start -n com.example.btgamepad/.MainActivity
 
 ---
 
-## 📱 In-App Controls & Connection
+## 🎮 HID Report Descriptor & Button Mapping
 
-1. **Launch the App**: Grant requested Bluetooth permissions (`BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_SCAN`).
-2. **Centralized 8-Bit Duck Button**:
-   - Central Xbox-style circular duck button in the connection dialog header.
-   - Pulses/blinks while discoverable and advertising BLE gamepad services.
-   - Turns solid glowing green upon successful host connection for 1.5 seconds, then auto-closes.
-3. **Connecting from PC**:
-   - On the PC, open Bluetooth settings.
-   - Scan for nearby devices. You will see **Xbox Gamepad** with a joystick/gamepad icon.
-   - Click pair/connect. The host OS pairs seamlessly.
-4. **Auto-Pair Accessibility Service**:
-   - Tap "Auto-Pair Service" at the bottom of the dialog to open Android Accessibility settings and enable the service for automated pairing dialog confirmation.
+The controller sends standard 8-byte HID gamepad input reports:
 
----
-
-## 🕹️ HID Report Descriptor & Button Mapping
-
-The app broadcasts standard 8-byte HID gamepad reports:
-- **Bytes 0–1**: 16 Digital Button Bitmask
-  - `Bit 0`: Button A (`BTN_SOUTH` / Code 304)
-  - `Bit 1`: Button B (`BTN_EAST` / Code 305)
-  - `Bit 2`: Button C (`BTN_C` / Code 306)
-  - `Bit 3`: Button X (`BTN_NORTH` / Code 307)
-  - `Bit 4`: Button Y (`BTN_WEST` / Code 308)
-  - `Bit 5`: Button Z (`BTN_Z` / Code 309)
-  - `Bit 6`: Left Bumper LB (`BTN_TL` / Code 310)
-  - `Bit 7`: Right Bumper RB (`BTN_TR` / Code 311)
-  - `Bit 8`: Left Trigger LT (`BTN_TL2` / Code 312)
-  - `Bit 9`: Right Trigger RT (`BTN_TR2` / Code 313)
-  - `Bit 10`: Select (`BTN_SELECT` / Code 314)
-  - `Bit 11`: Start (`BTN_START` / Code 315)
-  - `Bit 12`: Mode / Home (`BTN_MODE` / Code 316)
-  - `Bit 13`: Left Stick Click L3 (`BTN_THUMBL` / Code 317)
-  - `Bit 14`: Right Stick Click R3 (`BTN_THUMBR` / Code 318)
-  - `Bit 15`: Extra (`BTN_16` / Code 319)
-- **Bytes 2–5**: Left Stick X/Y, Right Stick X/Y (`0..255`, neutral = `128`)
-- **Bytes 6–7**: Left Trigger (Brake) & Right Trigger (Gas) (`0..255`, rest = `0`)
-
----
-
-## 🌐 Debug HTTP API (Port 8080)
-
-When the app is open and connected to the local network, you can interact with it via HTTP REST endpoints at `http://<PHONE_IP>:8080`:
-
-| Method | Endpoint | Description | Example Request Body |
+| Byte Index | Purpose | Values | Linux Kernel Mapping |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/status` | Connection state, advertising, device info, bonded hosts, report stats | None |
-| `GET` | `/discovered` | List nearby discovered Bluetooth devices from active scan | None |
+| **Bytes 0–1** | 16 Digital Buttons | 16-bit Bitmask | See Table Below |
+| **Byte 2** | Left Stick X Axis | `0` (Left) .. `128` (Center) .. `255` (Right) | `ABS_X` |
+| **Byte 3** | Left Stick Y Axis | `0` (Up) .. `128` (Center) .. `255` (Down) | `ABS_Y` |
+| **Byte 4** | Right Stick X Axis | `0` (Left) .. `128` (Center) .. `255` (Right) | `ABS_Z` |
+| **Byte 5** | Right Stick Y Axis | `0` (Up) .. `128` (Center) .. `255` (Down) | `ABS_RZ` |
+| **Byte 6** | Left Trigger (LT / Brake) | `0` (Released) .. `255` (Fully Depressed) | `ABS_BRAKE` |
+| **Byte 7** | Right Trigger (RT / Gas) | `0` (Released) .. `255` (Fully Depressed) | `ABS_GAS` |
+
+### Digital Button Bitmask (Bytes 0–1)
+
+| Bit | Button Name | Linux Event Code (`evdev`) | EV Key Name |
+| :---: | :--- | :---: | :--- |
+| `0` | **A** | `304` | `BTN_SOUTH` / `BTN_A` |
+| `1` | **B** | `305` | `BTN_EAST` / `BTN_B` |
+| `2` | **C** (Unused) | `306` | `BTN_C` |
+| `3` | **X** | `307` | `BTN_NORTH` / `BTN_X` |
+| `4` | **Y** | `308` | `BTN_WEST` / `BTN_Y` |
+| `5` | **Z** (Unused) | `309` | `BTN_Z` |
+| `6` | **LB** (Left Bumper) | `310` | `BTN_TL` |
+| `7` | **RB** (Right Bumper) | `311` | `BTN_TR` |
+| `8` | **LT** (Digital Click) | `312` | `BTN_TL2` |
+| `9` | **RT** (Digital Click) | `313` | `BTN_TR2` |
+| `10` | **SELECT** | `314` | `BTN_SELECT` |
+| `11` | **START** | `315` | `BTN_START` |
+| `12` | **HOME** (Mode) | `316` | `BTN_MODE` |
+| `13` | **L3** (Left Stick Click) | `317` | `BTN_THUMBL` |
+| `14` | **R3** (Right Stick Click) | `318` | `BTN_THUMBR` |
+
+---
+
+## 🌐 Embedded Debug HTTP API (Port 8080)
+
+When running on local Wi-Fi, the app hosts an embedded REST API at `http://<PHONE_IP>:8080` for diagnostics, test automation, and synthetic input injection:
+
+| Method | Endpoint | Description | Example Request Payload |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/status` | Connection state, advertising, bonded devices, and report statistics | None |
+| `POST` | `/connect` | Actively initiate Classic HID and BLE GATT connection to a specific device | `{"address": "14:75:5B:C0:1B:46"}` |
+| `POST` | `/disconnect` | Disconnect current active Bluetooth session | `{}` |
+| `POST` | `/guide_button` | Trigger synthetic Xbox Guide button interaction | `{"action": "short_press"}` or `{"action": "long_press"}` |
+| `POST` | `/button` | Tap, press, or release a controller button | `{"button": "A", "tapMs": 100}` or `{"button": "X", "pressed": true}` |
+| `POST` | `/stick` | Deflect analog thumbstick (`-1.0` to `1.0`) | `{"stick": "left", "x": 0.8, "y": -0.5}` |
+| `POST` | `/trigger` | Sweep analog trigger axis (`0.0` to `1.0`) | `{"trigger": "RT", "value": 0.75}` |
+| `POST` | `/send_report` | Dispatch raw 8-byte input report | `{"buttons": 1, "lx": 0.5, "lt": 1.0}` |
+| `GET` | `/discovered` | List nearby devices from inquiry scan | None |
 | `POST` | `/scan` | Start or stop Bluetooth inquiry scan | `{"action": "start"}` or `{"action": "stop"}` |
-| `POST` | `/advertise` | Start or stop BLE advertising | `{"action": "start"}` or `{"action": "stop"}` |
-| `GET` | `/logs?limit=50` | In-memory ring buffer debug logs | None |
-| `POST` | `/button` | Tap, press, or release a button | `{"button": "A", "tapMs": 100}` or `{"button": "LT", "pressed": true}` |
-| `POST` | `/stick` | Deflect analog stick (`-1.0` to `1.0`) | `{"stick": "left", "x": 1.0, "y": 0.0}` |
-| `POST` | `/disconnect` | Disconnect current BLE session | `{}` |
-| `POST` | `/send_report` | Send arbitrary 8-byte gamepad report | `{"buttons": 1, "lx": 0.5, "lt": 1.0}` |
+| `GET` | `/logs?limit=50` | Retrieve recent in-memory log buffer | None |
 | `POST` | `/clear_logs` | Clear in-memory log buffer | `{}` |
 
 ---
 
-## 🐧 Linux Verification
+## 🐧 Linux Verification & Testing
 
-Verify gamepad input recognition on Linux using `jstest` or `evtest`:
+Verify that your Linux system recognizes the controller and receives input events:
 
 ```bash
-# High-level joystick interface
-jstest --event /dev/input/js0
+# 1. Check if the Linux kernel registered the joystick device node
+ls -l /dev/input/js*
+cat /proc/bus/input/devices | grep -A 8 -B 2 -i "gamepad\|fold"
 
-# Low-level evdev interface
+# 2. Monitor high-level joystick events
+jstest /dev/input/js1
+
+# 3. Monitor raw evdev kernel events
 evtest /dev/input/eventX
+
+# 4. Web Gamepad Tester
+# Open in Google Chrome / Chromium / Firefox:
+https://hardwaretester.com/gamepad
 ```
