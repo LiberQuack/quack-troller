@@ -350,10 +350,13 @@ class BleGamepadServer(private val context: Context) {
                     DebugLogManager.i(TAG, "BLE GATT CONNECTED: ${device?.name ?: device?.address}")
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    connectedDevice = null
-                    _isConnected.value = false
-                    _controllerState.value = ControllerState.OFF
-                    _connectionStatus.value = "Disconnected"
+                    gattConnectedDevice = null
+                    if (classicConnectedDevice == null) {
+                        connectedDevice = null
+                        _isConnected.value = false
+                        _controllerState.value = ControllerState.OFF
+                        _connectionStatus.value = "Disconnected"
+                    }
                     DebugLogManager.i(TAG, "BLE GATT DISCONNECTED.")
                 }
             }
@@ -934,9 +937,34 @@ class BleGamepadServer(private val context: Context) {
         if (_controllerState.value == ControllerState.CONNECTED) return
         stateTimeoutJob?.cancel()
         DebugLogManager.i(TAG, "Guide short press: Reconnecting to previous host...")
+
+        val bonded = getBondedDevices()
+        val target = bonded.find { it.address == connectedDevice?.address } ?: bonded.firstOrNull()
+
+        if (target == null) {
+            DebugLogManager.i(TAG, "No bonded host found. Switching to Pairing / Sync mode.")
+            onGuideLongPress()
+            return
+        }
+
         _controllerState.value = ControllerState.RECONNECTING
         _connectionStatus.value = "Reconnecting..."
         startAdvertising()
+
+        DebugLogManager.i(TAG, "Active reconnecting to: ${target.name ?: target.address}")
+        scope.launch {
+            connectToDevice(target)
+            delay(1500L)
+            if (_controllerState.value == ControllerState.RECONNECTING) {
+                DebugLogManager.i(TAG, "Retry 1 reconnect to: ${target.name ?: target.address}")
+                connectToDevice(target)
+            }
+            delay(2500L)
+            if (_controllerState.value == ControllerState.RECONNECTING) {
+                DebugLogManager.i(TAG, "Retry 2 reconnect to: ${target.name ?: target.address}")
+                connectToDevice(target)
+            }
+        }
 
         // 15 seconds reconnect timeout -> Sleep/OFF mode
         stateTimeoutJob = scope.launch {
