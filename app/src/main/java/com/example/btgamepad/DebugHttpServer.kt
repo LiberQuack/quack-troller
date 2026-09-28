@@ -120,6 +120,8 @@ class DebugHttpServer(
             path == "/button" && method == "POST" -> handleButton(body)
             path == "/stick" && method == "POST" -> handleStick(body)
             path == "/disconnect" && method == "POST" -> handleDisconnect()
+            path == "/guide_button" && method == "POST" -> handleGuideButton(body)
+            path == "/clear_bonds" && method == "POST" -> handleClearBonds()
             path == "/scan" && method == "POST" -> handleScan(body)
             path == "/discovered" && method == "GET" -> handleDiscovered()
             path == "/advertise" && method == "POST" -> handleAdvertise(body)
@@ -156,6 +158,7 @@ class DebugHttpServer(
     private fun handleStatus(): String {
         return JSONObject().apply {
             put("connectionStatus", bleServer.connectionStatus.value)
+            put("controllerState", bleServer.controllerState.value.name)
             put("isConnected", bleServer.isConnected.value)
             put("isAdvertising", bleServer.isAdvertising.value)
             put("isScanning", bleServer.isScanning.value)
@@ -402,6 +405,35 @@ class DebugHttpServer(
                 put("error", e.message)
             }.toString()
         }
+    }
+
+
+    private fun handleGuideButton(body: String): String {
+        val json = if (body.isNotEmpty()) JSONObject(body) else JSONObject()
+        val action = json.optString("action", "short_press")
+        if (action == "long_press" || action == "sync") {
+            bleServer.onGuideLongPress()
+            return JSONObject().apply {
+                put("action", "long_press")
+                put("status", "sync_pairing_mode")
+                put("controllerState", bleServer.controllerState.value.name)
+            }.toString()
+        } else {
+            bleServer.onGuideShortPress()
+            return JSONObject().apply {
+                put("action", "short_press")
+                put("status", "reconnect_mode")
+                put("controllerState", bleServer.controllerState.value.name)
+            }.toString()
+        }
+    }
+
+    private fun handleClearBonds(): String {
+        bleServer.clearBondedDevices()
+        return JSONObject().apply {
+            put("success", true)
+            put("message", "Cleared all bonded devices via reflection")
+        }.toString()
     }
 
     private fun handleDisconnect(): String {

@@ -35,6 +35,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import android.widget.Toast
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -149,9 +152,8 @@ fun getDeviceIp(context: Context): String {
 @SuppressLint("MissingPermission")
 @Composable
 fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
-    val status by bleServer.connectionStatus.collectAsState()
     val isConnected by bleServer.isConnected.collectAsState()
-    val isAdvertising by bleServer.isAdvertising.collectAsState()
+    val controllerState by bleServer.controllerState.collectAsState()
     val currentBtName by bleServer.currentBluetoothName.collectAsState()
 
     var showConnectDialog by remember { mutableStateOf(false) }
@@ -191,24 +193,39 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp)) {
-        // Top status and Bluetooth connection action bar
-        Row(
+        // Top status and Bluetooth connection action bar with centralized Quack Guide Button
+        Box(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            contentAlignment = Alignment.Center
         ) {
-            // Status and IP Info
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Status and IP Info on Left
+            Row(
+                modifier = Modifier.align(Alignment.CenterStart),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 // Connection indicator dot
                 Box(
                     modifier = Modifier
                         .size(10.dp)
                         .clip(CircleShape)
-                        .background(if (isConnected) Color(0xFF00E676) else if (isAdvertising) Color(0xFFFFB300) else Color(0xFFFF5252))
+                        .background(
+                            when (controllerState) {
+                                ControllerState.CONNECTED -> Color(0xFF00E676)
+                                ControllerState.PAIRING -> Color(0xFFFFB300)
+                                ControllerState.RECONNECTING -> Color(0xFF29B6F6)
+                                ControllerState.OFF -> Color(0xFFFF5252)
+                            }
+                        )
                 )
                 Column {
                     Text(
-                        text = if (isConnected) "Connected: ${bleServer.connectedDevice?.name ?: "Host"}" else "Status: $status",
+                        text = when (controllerState) {
+                            ControllerState.CONNECTED -> "Connected: ${bleServer.connectedDevice?.name ?: "Host"}"
+                            ControllerState.PAIRING -> "Pairing / Sync"
+                            ControllerState.RECONNECTING -> "Reconnecting..."
+                            ControllerState.OFF -> "Disconnected (Idle)"
+                        },
                         color = Color.White,
                         fontSize = 13.sp
                     )
@@ -220,8 +237,24 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                 }
             }
 
-            // Connection action buttons
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Central Quack Circle Icon (Xbox Guide Button with 8-bit Duck)
+            QuackGuideButton(
+                controllerState = controllerState,
+                onShortPress = {
+                    bleServer.onGuideShortPress()
+                },
+                onLongPress = {
+                    Toast.makeText(context, "Pairing Sync: Cleared old bonds", Toast.LENGTH_SHORT).show()
+                    bleServer.onGuideLongPress()
+                }
+            )
+
+            // Connection action buttons on Right
+            Row(
+                modifier = Modifier.align(Alignment.CenterEnd),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 // Read-only announced Bluetooth name label pill
                 Surface(
                     shape = RoundedCornerShape(8.dp),
@@ -282,10 +315,10 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                 BumperButton("LB") { updateButton(BleGamepadServer.BTN_LB, it) }
             }
 
-            // Center System Buttons: Select, Mode/Home, Start
+            // Center System Buttons: Select, Home, Start
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SystemButton("SELECT") { updateButton(BleGamepadServer.BTN_SELECT, it) }
-                SystemButton("MODE", isHome = true) { updateButton(BleGamepadServer.BTN_MODE, it) }
+                SystemButton("HOME", isHome = true) { updateButton(BleGamepadServer.BTN_MODE, it) }
                 SystemButton("START") { updateButton(BleGamepadServer.BTN_START, it) }
             }
 
@@ -362,19 +395,6 @@ fun ConnectDeviceDialog(
     val discoveredDevices by bleServer.discoveredDevices.collectAsState()
     val isScanning by bleServer.isScanning.collectAsState()
     val isConnected by bleServer.isConnected.collectAsState()
-    val isAdvertising by bleServer.isAdvertising.collectAsState()
-
-    // Blinking animation for discoverable state
-    val infiniteTransition = rememberInfiniteTransition(label = "discoverable_blink")
-    val blinkAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 650, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "blink_alpha"
-    )
 
     // Auto-close dialog after 1.5s when connected
     LaunchedEffect(isConnected) {
@@ -406,76 +426,47 @@ fun ConnectDeviceDialog(
                 modifier = Modifier.padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Top Action Bar with centralized 8-bit Duck Button
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    // Centralized 8-Bit Duck Circle Button (Xbox style)
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        val circleBorderColor = when {
-                            isConnected -> Color(0xFF00E676)
-                            isAdvertising -> Color(0xFFFFD54F).copy(alpha = blinkAlpha)
-                            else -> Color(0xFF55556A)
-                        }
-
-                        val circleBgColor = when {
-                            isConnected -> Color(0xFF1B3828)
-                            isAdvertising -> Color(0xFF38321B).copy(alpha = (blinkAlpha * 0.4f).coerceIn(0.15f, 0.4f))
-                            else -> Color(0xFF2B2B38)
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .size(54.dp)
-                                .clip(CircleShape)
-                                .background(circleBgColor)
-                                .border(3.dp, circleBorderColor, CircleShape)
-                                .clickable {
-                                    // Re-trigger advertising and discovery
-                                    bleServer.startAdvertising()
-                                    bleServer.startDiscovery()
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            PixelDuckIcon(size = 32.dp)
-                        }
-
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = when {
-                                isConnected -> "CONNECTED"
-                                isAdvertising -> "DISCOVERABLE"
-                                else -> "PAIRING READY"
-                            },
-                            fontSize = 11.sp,
-                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-                            color = when {
-                                isConnected -> Color(0xFF00E676)
-                                isAdvertising -> Color(0xFFFFD54F)
-                                else -> Color.LightGray
-                            }
-                        )
+                // Top Action Bar with Refresh, Title, Clear Paired Hosts, Close
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = {
+                        bondedDevices.clear()
+                        bondedDevices.addAll(bleServer.getBondedDevices())
+                        bleServer.startAdvertising()
+                        bleServer.startDiscovery()
+                    }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.LightGray)
                     }
 
-                    // Left/Right Action Icons
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        IconButton(onClick = {
-                            bondedDevices.clear()
-                            bondedDevices.addAll(bleServer.getBondedDevices())
-                            bleServer.startAdvertising()
-                            bleServer.startDiscovery()
-                        }) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.LightGray)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "Bluetooth Gamepad Hosts",
+                            fontSize = 14.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Button(
+                            onClick = {
+                                bleServer.clearBondedDevices()
+                                bondedDevices.clear()
+                                bondedDevices.addAll(bleServer.getBondedDevices())
+                                Toast.makeText(context, "Cleared paired hosts", Toast.LENGTH_SHORT).show()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.height(26.dp)
+                        ) {
+                            Text("Clear Paired Hosts", fontSize = 10.sp, color = Color.White)
                         }
+                    }
 
-                        IconButton(onClick = onDismiss) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.LightGray)
-                        }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.LightGray)
                     }
                 }
 
@@ -514,14 +505,29 @@ fun ConnectDeviceDialog(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(dev.name ?: "Host PC", color = Color.White, fontSize = 13.sp)
                                     Text(dev.address, color = Color.Gray, fontSize = 10.sp)
                                 }
-                                if (isThisConnected) {
-                                    Text("Connected", color = Color(0xFF00E676), fontSize = 12.sp)
-                                } else {
-                                    Text("Pair / Connect", color = Color(0xFF64B5F6), fontSize = 11.sp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (isThisConnected) {
+                                        Text("Connected", color = Color(0xFF00E676), fontSize = 12.sp)
+                                    } else {
+                                        Text("Pair / Connect", color = Color(0xFF64B5F6), fontSize = 11.sp)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            bleServer.unpairDevice(dev)
+                                            bondedDevices.remove(dev)
+                                            Toast.makeText(context, "Unpaired ${dev.name ?: dev.address}", Toast.LENGTH_SHORT).show()
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Unpair", tint = Color(0xFFEF5350), modifier = Modifier.size(16.dp))
+                                    }
                                 }
                             }
                             HorizontalDivider(color = Color(0xFF333342))
@@ -630,6 +636,77 @@ fun ConnectDeviceDialog(
                 }
             }
         }
+    }
+}
+
+// Xbox Guide Button with authentic LED blinking frequencies and 8-bit Duck icon
+@Composable
+fun QuackGuideButton(
+    controllerState: ControllerState,
+    onShortPress: () -> Unit,
+    onLongPress: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // 1.0 Hz = 1000ms period (500ms cycle), 3.5 Hz = ~280ms period (140ms cycle)
+    val blinkDuration = when (controllerState) {
+        ControllerState.RECONNECTING -> 500 // Slow pulse ~1.0 Hz
+        ControllerState.PAIRING -> 140      // Fast sync flash ~3.5 Hz
+        else -> 1000
+    }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "QuackGuideBlink")
+    val alpha by infiniteTransition.animateFloat(
+        initialValue = 0.15f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = blinkDuration, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "AlphaAnimation"
+    )
+
+    val buttonAlpha = when (controllerState) {
+        ControllerState.CONNECTED -> 1.0f
+        ControllerState.OFF -> 0.25f
+        ControllerState.RECONNECTING, ControllerState.PAIRING -> alpha
+    }
+
+    val ringColor = when (controllerState) {
+        ControllerState.CONNECTED -> Color(0xFF00E676)
+        ControllerState.PAIRING -> Color(0xFFFFD54F)
+        ControllerState.RECONNECTING -> Color(0xFF4FC3F7)
+        ControllerState.OFF -> Color(0xFF55556A)
+    }
+
+    val bgColor = when (controllerState) {
+        ControllerState.CONNECTED -> Color(0xFF143822)
+        ControllerState.PAIRING -> Color(0xFF38321B)
+        ControllerState.RECONNECTING -> Color(0xFF162D3D)
+        ControllerState.OFF -> Color(0xFF22222E)
+    }
+
+    Box(
+        modifier = modifier
+            .size(54.dp)
+            .clip(CircleShape)
+            .background(bgColor)
+            .border(
+                width = if (controllerState == ControllerState.CONNECTED) 3.dp else 2.dp,
+                color = ringColor.copy(alpha = buttonAlpha),
+                shape = CircleShape
+            )
+            .pointerInput(controllerState) {
+                detectTapGestures(
+                    onTap = { onShortPress() },
+                    onLongPress = { onLongPress() }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        PixelDuckIcon(
+            size = 32.dp,
+            modifier = Modifier.graphicsLayer(alpha = buttonAlpha)
+        )
     }
 }
 

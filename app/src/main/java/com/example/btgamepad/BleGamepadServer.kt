@@ -22,6 +22,13 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+enum class ControllerState {
+    OFF,
+    RECONNECTING, // Slow blink ~1.0 Hz (targeting last device)
+    PAIRING,      // Fast blink ~3.5 Hz (open discovery)
+    CONNECTED     // Solid light
+}
+
 @SuppressLint("MissingPermission")
 class BleGamepadServer(private val context: Context) {
 
@@ -39,6 +46,11 @@ class BleGamepadServer(private val context: Context) {
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+    private val _controllerState = MutableStateFlow(ControllerState.OFF)
+    val controllerState: StateFlow<ControllerState> = _controllerState.asStateFlow()
+
+    private var stateTimeoutJob: Job? = null
 
     private val _isAdvertising = MutableStateFlow(false)
     val isAdvertising: StateFlow<Boolean> = _isAdvertising.asStateFlow()
@@ -210,15 +222,32 @@ class BleGamepadServer(private val context: Context) {
             } else {
                 DebugLogManager.i(TAG, "All GATT services (DevInfo, Battery, HOGP) registered successfully. Starting advertising...")
                 startAdvertising()
+                _controllerState.value = ControllerState.PAIRING
+                _connectionStatus.value = "Discoverable as Xbox Controller"
             }
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
             DebugLogManager.i(TAG, "GATT onConnectionStateChange: device=${device?.name ?: device?.address}, status=$status, newState=$newState")
+            
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                // Host rejected bond or encryption failed (The "Forget" asymmetry problem)
+                DebugLogManager.w(TAG, "Connection failure status=$status. Clearing stale bond for ${device?.address}...")
+                device?.let { unpairDevice(it) }
+
+                stateTimeoutJob?.cancel()
+                _controllerState.value = ControllerState.PAIRING
+                _connectionStatus.value = "Auth failed - Pair again"
+                startAdvertising()
+                return
+            }
+
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    stateTimeoutJob?.cancel()
                     connectedDevice = device
                     _isConnected.value = true
+                    _controllerState.value = ControllerState.CONNECTED
                     _connectionStatus.value = "Connected: ${device?.name ?: device?.address}"
                     DebugLogManager.i(TAG, "BLE GATT CONNECTED: ${device?.name ?: device?.address}")
                 }
@@ -227,9 +256,9 @@ class BleGamepadServer(private val context: Context) {
                         connectedDevice = null
                     }
                     _isConnected.value = false
-                    _connectionStatus.value = "Advertising (Disconnected)"
-                    DebugLogManager.i(TAG, "BLE GATT DISCONNECTED. Resuming advertisement...")
-                    startAdvertising()
+                    _controllerState.value = ControllerState.OFF
+                    _connectionStatus.value = "Disconnected"
+                    DebugLogManager.i(TAG, "BLE GATT DISCONNECTED.")
                 }
             }
         }
@@ -436,6 +465,8 @@ class BleGamepadServer(private val context: Context) {
     fun stop() {
         isStarted = false
         DebugLogManager.i(TAG, "Stopping BleGamepadServer...")
+        stateTimeoutJob?.cancel()
+        _controllerState.value = ControllerState.OFF
         stopDiscovery()
 
         try {
@@ -649,6 +680,74 @@ class BleGamepadServer(private val context: Context) {
             DebugLogManager.i(TAG, "cancelDiscovery called")
         }
         _isScanning.value = false
+    }
+
+
+    fun unpairDevice(device: BluetoothDevice) {
+        try {
+            val removeBondMethod = device.javaClass.getMethod("removeBond")
+            val res = removeBondMethod.invoke(device)
+            DebugLogManager.i(TAG, "removeBond for ${device.name ?: device.address} returned: $res")
+        } catch (e: Exception) {
+            DebugLogManager.w(TAG, "Failed to removeBond for ${device.address}: ${e.message}")
+        }
+    }
+
+    fun clearBondedDevices() {
+        try {
+            val bonded = adapter?.bondedDevices
+            DebugLogManager.i(TAG, "Clearing ${bonded?.size ?: 0} bonded devices via reflection...")
+            bonded?.forEach { dev ->
+                unpairDevice(dev)
+            }
+        } catch (e: Exception) {
+            DebugLogManager.w(TAG, "clearBondedDevices exception: ${e.message}")
+        }
+    }
+
+    // Short press on Guide/Xbox button: Reconnect mode (slow pulse ~1.0 Hz)
+    fun onGuideShortPress() {
+        if (_controllerState.value == ControllerState.CONNECTED) return
+        stateTimeoutJob?.cancel()
+        DebugLogManager.i(TAG, "Guide short press: Reconnecting to previous host...")
+        _controllerState.value = ControllerState.RECONNECTING
+        _connectionStatus.value = "Reconnecting..."
+        startAdvertising()
+
+        // 15 seconds reconnect timeout -> Sleep/OFF mode
+        stateTimeoutJob = scope.launch {
+            delay(15_000L)
+            if (_controllerState.value == ControllerState.RECONNECTING) {
+                DebugLogManager.i(TAG, "Reconnecting timeout (15s). Powering down advertisement.")
+                stopAdvertising()
+                _controllerState.value = ControllerState.OFF
+                _connectionStatus.value = "Idle (Sleeping)"
+            }
+        }
+    }
+
+    // Long press on Guide/Xbox button: Force Xbox Sync / New Pairing mode (fast flash ~3.5 Hz)
+    fun onGuideLongPress() {
+        stateTimeoutJob?.cancel()
+        DebugLogManager.i(TAG, "Guide long press (Xbox Sync): clearing bonds & entering fast pairing mode...")
+        clearBondedDevices()
+
+        _controllerState.value = ControllerState.PAIRING
+        _connectionStatus.value = "Pairing Mode (Open Discovery)"
+        startAdvertising()
+        startDiscovery()
+
+        // 2 minutes pairing timeout -> Sleep/OFF mode
+        stateTimeoutJob = scope.launch {
+            delay(120_000L)
+            if (_controllerState.value == ControllerState.PAIRING) {
+                DebugLogManager.i(TAG, "Pairing timeout (2m). Powering down advertisement.")
+                stopAdvertising()
+                stopDiscovery()
+                _controllerState.value = ControllerState.OFF
+                _connectionStatus.value = "Idle (Sleeping)"
+            }
+        }
     }
 
     fun getBondedDevices(): List<BluetoothDevice> {
