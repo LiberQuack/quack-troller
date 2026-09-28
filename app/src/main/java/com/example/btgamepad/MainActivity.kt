@@ -155,6 +155,7 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
     val isConnected by bleServer.isConnected.collectAsState()
     val controllerState by bleServer.controllerState.collectAsState()
     val currentBtName by bleServer.currentBluetoothName.collectAsState()
+    val lastConnectedName by bleServer.lastConnectedName.collectAsState()
 
     var showConnectDialog by remember { mutableStateOf(false) }
 
@@ -203,35 +204,48 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Left Label: Connection status with indicator dot
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                // Left Label: Connection status with indicator dot & Last Connected sub-label
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when (controllerState) {
-                                    ControllerState.CONNECTED -> Color(0xFF00E676)
-                                    ControllerState.PAIRING -> Color(0xFFFFB300)
-                                    ControllerState.RECONNECTING -> Color(0xFF29B6F6)
-                                    ControllerState.OFF -> Color(0xFF757588)
-                                }
-                            )
-                    )
-                    Text(
-                        text = when (controllerState) {
-                            ControllerState.CONNECTED -> "Connected: ${bleServer.connectedDevice?.name ?: "Host"}"
-                            ControllerState.PAIRING -> "Pairing / Sync"
-                            ControllerState.RECONNECTING -> "Reconnecting..."
-                            ControllerState.OFF -> "Disconnected"
-                        },
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when (controllerState) {
+                                        ControllerState.CONNECTED -> Color(0xFF00E676)
+                                        ControllerState.PAIRING -> Color(0xFFFFB300)
+                                        ControllerState.RECONNECTING -> Color(0xFF29B6F6)
+                                        ControllerState.OFF -> Color(0xFF757588)
+                                    }
+                                )
+                        )
+                        Text(
+                            text = when (controllerState) {
+                                ControllerState.CONNECTED -> "Connected: ${bleServer.connectedDevice?.name ?: lastConnectedName.ifEmpty { "Host" }}"
+                                ControllerState.PAIRING -> "Pairing / Sync"
+                                ControllerState.RECONNECTING -> "Reconnecting..."
+                                ControllerState.OFF -> "Disconnected"
+                            },
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                        )
+                    }
+                    if (controllerState != ControllerState.CONNECTED && lastConnectedName.isNotEmpty()) {
+                        Text(
+                            text = "Last Connected: $lastConnectedName",
+                            fontSize = 10.sp,
+                            color = Color(0xFFAAAAAA),
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Normal
+                        )
+                    }
                 }
 
                 // Center Quack Circle Icon (Xbox Guide Button with 8-bit Duck)
@@ -241,7 +255,7 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                         bleServer.onGuideShortPress()
                     },
                     onLongPress = {
-                        Toast.makeText(context, "Pairing Sync: Cleared old bonds", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Pairing Mode: Open Discovery", Toast.LENGTH_SHORT).show()
                         bleServer.onGuideLongPress()
                     }
                 )

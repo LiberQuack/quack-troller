@@ -82,6 +82,16 @@ class BleGamepadServer(private val context: Context) {
         get() = prefs.getString("original_adapter_name", null)
         set(value) = prefs.edit().putString("original_adapter_name", value).apply()
 
+    private val _lastConnectedName = MutableStateFlow<String>(prefs.getString("last_connected_name", "") ?: "")
+    val lastConnectedName: StateFlow<String> = _lastConnectedName.asStateFlow()
+
+    fun updateLastConnectedName(name: String) {
+        if (name.isNotEmpty() && name != "Unknown") {
+            _lastConnectedName.value = name
+            prefs.edit().putString("last_connected_name", name).apply()
+        }
+    }
+
     private val _currentBluetoothName = MutableStateFlow<String>("Unknown")
     val currentBluetoothName: StateFlow<String> = _currentBluetoothName.asStateFlow()
 
@@ -277,9 +287,15 @@ class BleGamepadServer(private val context: Context) {
                     if (device != null) {
                         stateTimeoutJob?.cancel()
                         connectedDevice = device
-                        scope.launch {
-                            delay(400)
-                            connectToDevice(device)
+                        // Only initiate HID connection if already bonded!
+                        // If it's currently BOND_BONDING (11) or BOND_NONE (10), wait for BOND_BONDED
+                        if (device.bondState == BluetoothDevice.BOND_BONDED) {
+                            scope.launch {
+                                delay(400)
+                                connectToDevice(device)
+                            }
+                        } else {
+                            DebugLogManager.i(TAG, "ACL Connected while bonding (bondState=${device.bondState}). Waiting for BOND_BONDED before connecting HID.")
                         }
                     }
                 }
@@ -576,6 +592,7 @@ class BleGamepadServer(private val context: Context) {
                     _isConnected.value = true
                     _controllerState.value = ControllerState.CONNECTED
                     _connectionStatus.value = "Connected: $name"
+                    updateLastConnectedName(name)
                     DebugLogManager.i(TAG, "Classic HID Gamepad CONNECTED: $name")
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
@@ -932,9 +949,29 @@ class BleGamepadServer(private val context: Context) {
         }
     }
 
+    fun isConnectionActive(): Boolean {
+        if (_isConnected.value && connectedDevice != null) return true
+        if (classicConnectedDevice != null) return true
+        if (gattConnectedDevice != null) return true
+        val dev = connectedDevice ?: return false
+        return try {
+            val isConnectedMethod = dev.javaClass.getMethod("isConnected")
+            (isConnectedMethod.invoke(dev) as? Boolean) == true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     // Short press on Guide/Xbox button: Reconnect mode (slow pulse ~1.0 Hz)
     fun onGuideShortPress() {
-        if (_controllerState.value == ControllerState.CONNECTED) return
+        if (isConnectionActive()) {
+            DebugLogManager.i(TAG, "Guide press: Previous connection is still active. Keeping connected.")
+            _isConnected.value = true
+            _controllerState.value = ControllerState.CONNECTED
+            val name = connectedDevice?.name ?: lastConnectedName.value.ifEmpty { "Host" }
+            _connectionStatus.value = "Connected: $name"
+            return
+        }
         stateTimeoutJob?.cancel()
         DebugLogManager.i(TAG, "Guide short press: Reconnecting to previous host...")
 
@@ -980,9 +1017,17 @@ class BleGamepadServer(private val context: Context) {
 
     // Long press on Guide/Xbox button: Force Xbox Sync / New Pairing mode (fast flash ~3.5 Hz)
     fun onGuideLongPress() {
+        if (isConnectionActive()) {
+            DebugLogManager.i(TAG, "Guide long press: Connection is active. Preserving link.")
+            _isConnected.value = true
+            _controllerState.value = ControllerState.CONNECTED
+            val name = connectedDevice?.name ?: lastConnectedName.value.ifEmpty { "Host" }
+            _connectionStatus.value = "Connected: $name"
+            return
+        }
         stateTimeoutJob?.cancel()
-        DebugLogManager.i(TAG, "Guide long press (Xbox Sync): clearing bonds & entering fast pairing mode...")
-        clearBondedDevices()
+        DebugLogManager.i(TAG, "Guide long press (Xbox Sync): Opening pairing & discovery (lazy bonds preserved)...")
+        // Lazy bond retention: Do NOT wipe stored bonds so bonded hosts can reconnect seamlessly!
 
         _controllerState.value = ControllerState.PAIRING
         _connectionStatus.value = "Pairing Mode (Open Discovery)"
