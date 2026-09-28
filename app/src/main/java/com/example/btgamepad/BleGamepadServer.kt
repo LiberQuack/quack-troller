@@ -32,6 +32,7 @@ class BleGamepadServer(private val context: Context) {
     var connectedDevice: BluetoothDevice? = null
         private set
     private var inputReportChar: BluetoothGattCharacteristic? = null
+    private var lastReportBytes = ByteArray(8) { 0 }
 
     private val _connectionStatus = MutableStateFlow("Idle")
     val connectionStatus: StateFlow<String> = _connectionStatus.asStateFlow()
@@ -91,6 +92,10 @@ class BleGamepadServer(private val context: Context) {
         const val TAG = "BleGamepadServer"
 
         // Standard Bluetooth SIG UUIDs
+        val UUID_SERVICE_GAP: UUID      = UUID.fromString("00001800-0000-1000-8000-00805F9B34FB")
+        val UUID_CHAR_DEVICE_NAME: UUID = UUID.fromString("00002A00-0000-1000-8000-00805F9B34FB")
+        val UUID_CHAR_APPEARANCE: UUID  = UUID.fromString("00002A01-0000-1000-8000-00805F9B34FB")
+
         val UUID_SERVICE_DEV_INFO: UUID = UUID.fromString("0000180A-0000-1000-8000-00805F9B34FB")
         val UUID_CHAR_PNP_ID: UUID     = UUID.fromString("00002A50-0000-1000-8000-00805F9B34FB")
         val UUID_CHAR_MFR_NAME: UUID   = UUID.fromString("00002A29-0000-1000-8000-00805F9B34FB")
@@ -105,7 +110,7 @@ class BleGamepadServer(private val context: Context) {
         val UUID_CHAR_REPORT: UUID      = UUID.fromString("00002A4D-0000-1000-8000-00805F9B34FB")
         val UUID_CHAR_PROTO_MODE: UUID  = UUID.fromString("00002A4E-0000-1000-8000-00805F9B34FB")
 
-        val UUID_DESC_CCCD: UUID        = UUID.fromString("00002902-0000-1000-8000-00805F9F34FB") // 0x2902
+        val UUID_DESC_CCCD: UUID        = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB") // 0x2902
         val UUID_DESC_REPORT_REF: UUID  = UUID.fromString("00002908-0000-1000-8000-00805F9B34FB")
 
         // 8-byte HID Gamepad Report Descriptor (Usage Page Gamepad, 16 Buttons, 4 Axes, 2 Triggers)
@@ -222,18 +227,35 @@ class BleGamepadServer(private val context: Context) {
             offset: Int,
             characteristic: BluetoothGattCharacteristic?
         ) {
-            val value = characteristic?.value
-            if (value == null) {
+            val uuid = characteristic?.uuid
+            DebugLogManager.d(TAG, "onCharacteristicReadRequest: uuid=$uuid, offset=$offset")
+
+            val rawBytes = when (uuid) {
+                UUID_CHAR_PNP_ID -> byteArrayOf(0x02, 0x5E, 0x04, 0xFD.toByte(), 0x02, 0x00, 0x01)
+                UUID_CHAR_MFR_NAME -> "Microsoft".toByteArray()
+                UUID_CHAR_BATTERY -> byteArrayOf(0x64)
+                UUID_CHAR_HID_INFO -> byteArrayOf(0x11, 0x01, 0x00, 0x02)
+                UUID_CHAR_REPORT_MAP -> GAMEPAD_REPORT_MAP
+                UUID_CHAR_PROTO_MODE -> byteArrayOf(0x01)
+                UUID_CHAR_REPORT -> lastReportBytes
+                UUID_CHAR_APPEARANCE -> byteArrayOf(0xC4.toByte(), 0x03.toByte())
+                UUID_CHAR_DEVICE_NAME -> _currentBluetoothName.value.toByteArray()
+                else -> characteristic?.value
+            }
+
+            if (rawBytes == null) {
+                DebugLogManager.w(TAG, "Characteristic read failed: unknown uuid $uuid")
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
                 return
             }
 
-            if (offset >= value.size) {
+            if (offset >= rawBytes.size) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, byteArrayOf())
                 return
             }
 
-            val slice = value.copyOfRange(offset, value.size)
+            val slice = rawBytes.copyOfRange(offset, rawBytes.size)
+            DebugLogManager.d(TAG, "Responding read for $uuid: ${slice.size} bytes (offset $offset of ${rawBytes.size})")
             gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
         }
 
@@ -243,8 +265,22 @@ class BleGamepadServer(private val context: Context) {
             offset: Int,
             descriptor: BluetoothGattDescriptor?
         ) {
-            val value = descriptor?.value ?: byteArrayOf(0x00, 0x00)
-            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            val uuid = descriptor?.uuid
+            DebugLogManager.d(TAG, "onDescriptorReadRequest: uuid=$uuid, offset=$offset")
+
+            val rawBytes = when (uuid) {
+                UUID_DESC_REPORT_REF -> byteArrayOf(0x01, 0x01)
+                UUID_DESC_CCCD -> descriptor?.value ?: byteArrayOf(0x00, 0x00)
+                else -> descriptor?.value ?: byteArrayOf(0x00, 0x00)
+            }
+
+            if (offset >= rawBytes.size) {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, byteArrayOf())
+                return
+            }
+
+            val slice = rawBytes.copyOfRange(offset, rawBytes.size)
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
         }
 
         override fun onDescriptorWriteRequest(
@@ -371,7 +407,7 @@ class BleGamepadServer(private val context: Context) {
             }
 
             val friendlyName = getFriendlyDeviceName()
-            val targetName = "Xbox Gamepad"
+            val targetName = "Gamepad - $friendlyName"
             ad.name = targetName
             _currentBluetoothName.value = targetName
             DebugLogManager.i(TAG, "Set Bluetooth adapter name to: '$targetName'")
@@ -414,6 +450,31 @@ class BleGamepadServer(private val context: Context) {
         gattServer = bluetoothManager.openGattServer(context, gattCallback) ?: run {
             DebugLogManager.e(TAG, "Failed to openGattServer!")
             return
+        }
+
+        // 0. Generic Access Service (GAP 0x1800) with Appearance (0x03C4 = Gamepad) & Device Name
+        val gapService = BluetoothGattService(UUID_SERVICE_GAP, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        val appearanceChar = BluetoothGattCharacteristic(
+            UUID_CHAR_APPEARANCE,
+            BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        ).apply {
+            // 0x03C4 Gamepad in Little Endian: 0xC4, 0x03
+            value = byteArrayOf(0xC4.toByte(), 0x03.toByte())
+        }
+        val devNameChar = BluetoothGattCharacteristic(
+            UUID_CHAR_DEVICE_NAME,
+            BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        ).apply {
+            value = _currentBluetoothName.value.toByteArray()
+        }
+        gapService.addCharacteristic(appearanceChar)
+        gapService.addCharacteristic(devNameChar)
+        try {
+            gattServer?.addService(gapService)
+        } catch (e: Exception) {
+            DebugLogManager.w(TAG, "GAP service add exception (may be system managed): ${e.message}")
         }
 
         // 1. Device Information Service (PnP ID spoofing: VID 0x045E MSFT, PID 0x02FD Xbox Wireless)
@@ -552,11 +613,12 @@ class BleGamepadServer(private val context: Context) {
 
         // Primary packet: Broadcast HID Service UUID and Gamepad Appearance 0x03C4
         // Appearance 0x03C4 = 964 (Category: HID, Subcategory: Gamepad)
-        // Advertising packet (max 31 bytes total)
-        // Service UUID (16-bit 0x1812: 4 bytes) + Device Name ("Xbox Gamepad": 14 bytes)
+        // Advertising packet: Service UUID 0x1812 (HOGP) + Gamepad Appearance (0x03C4) + Device Name
+        // Appearance Service Data 0x1800 -> [0xC4, 0x03] gives BlueZ/Windows immediate Gamepad hint
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(true)
             .addServiceUuid(ParcelUuid(UUID_SERVICE_HOGP))
+            .addServiceData(ParcelUuid(UUID_SERVICE_GAP), byteArrayOf(0xC4.toByte(), 0x03.toByte()))
             .build()
 
         try {
