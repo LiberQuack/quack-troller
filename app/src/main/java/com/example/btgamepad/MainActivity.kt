@@ -164,7 +164,6 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
     var ltValue by remember { mutableFloatStateOf(0f) }
     var rtValue by remember { mutableFloatStateOf(0f) }
 
-    val ipAddress = remember { getDeviceIp(context) }
 
     // Stream report updates whenever inputs change
     LaunchedEffect(buttons, leftStick, rightStick, ltValue, rtValue) {
@@ -193,107 +192,96 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp)) {
-        // Top status and Bluetooth connection action bar with centralized Quack Guide Button
+        // Top status and Bluetooth connection action bar: [Label - Duck - Label] grouped together in center, Advanced button on corner
         Box(
             modifier = Modifier.fillMaxWidth(),
             contentAlignment = Alignment.Center
         ) {
-            // Status and IP Info on Left
+            // Group of 3 centered together: [Status Label] - [Duck Guide Button] - [BT Name Label]
             Row(
-                modifier = Modifier.align(Alignment.CenterStart),
+                modifier = Modifier.align(Alignment.Center),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Connection indicator dot
-                Box(
-                    modifier = Modifier
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(
-                            when (controllerState) {
-                                ControllerState.CONNECTED -> Color(0xFF00E676)
-                                ControllerState.PAIRING -> Color(0xFFFFB300)
-                                ControllerState.RECONNECTING -> Color(0xFF29B6F6)
-                                ControllerState.OFF -> Color(0xFFFF5252)
-                            }
-                        )
-                )
-                Column {
+                // Left Label: Connection status with indicator dot
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when (controllerState) {
+                                    ControllerState.CONNECTED -> Color(0xFF00E676)
+                                    ControllerState.PAIRING -> Color(0xFFFFB300)
+                                    ControllerState.RECONNECTING -> Color(0xFF29B6F6)
+                                    ControllerState.OFF -> Color(0xFF757588)
+                                }
+                            )
+                    )
                     Text(
                         text = when (controllerState) {
                             ControllerState.CONNECTED -> "Connected: ${bleServer.connectedDevice?.name ?: "Host"}"
                             ControllerState.PAIRING -> "Pairing / Sync"
                             ControllerState.RECONNECTING -> "Reconnecting..."
-                            ControllerState.OFF -> "Disconnected (Idle)"
+                            ControllerState.OFF -> "Disconnected"
                         },
                         color = Color.White,
-                        fontSize = 13.sp
-                    )
-                    Text(
-                        text = "http://$ipAddress:8080",
-                        color = Color(0xFF90CAF9),
-                        fontSize = 11.sp
+                        fontSize = 12.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
                     )
                 }
+
+                // Center Quack Circle Icon (Xbox Guide Button with 8-bit Duck)
+                QuackGuideButton(
+                    controllerState = controllerState,
+                    onShortPress = {
+                        bleServer.onGuideShortPress()
+                    },
+                    onLongPress = {
+                        Toast.makeText(context, "Pairing Sync: Cleared old bonds", Toast.LENGTH_SHORT).show()
+                        bleServer.onGuideLongPress()
+                    }
+                )
+
+                // Right Label: Read-only announced Bluetooth name
+                Text(
+                    text = "BT: $currentBtName",
+                    fontSize = 12.sp,
+                    color = Color(0xFF81D4FA),
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Normal
+                )
             }
 
-            // Central Quack Circle Icon (Xbox Guide Button with 8-bit Duck)
-            QuackGuideButton(
-                controllerState = controllerState,
-                onShortPress = {
-                    bleServer.onGuideShortPress()
-                },
-                onLongPress = {
-                    Toast.makeText(context, "Pairing Sync: Cleared old bonds", Toast.LENGTH_SHORT).show()
-                    bleServer.onGuideLongPress()
-                }
-            )
-
-            // Connection action buttons on Right
+            // Right Corner Action Buttons: Disconnect (if connected) & Advanced Button
             Row(
                 modifier = Modifier.align(Alignment.CenterEnd),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Read-only announced Bluetooth name label pill
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = Color(0xFF232332),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF3F3F56)),
-                    modifier = Modifier.height(34.dp)
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "BT: $currentBtName",
-                            fontSize = 11.sp,
-                            color = Color(0xFF81D4FA)
-                        )
-                    }
-                }
-
                 if (isConnected) {
                     Button(
                         onClick = { bleServer.disconnectDevice() },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.height(34.dp)
                     ) {
-                        Text("Disconnect", fontSize = 12.sp)
+                        Text("Disconnect", fontSize = 12.sp, color = Color.White)
                     }
-                } else {
-                    Button(
-                        onClick = { showConnectDialog = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E88E5)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Text("Connect BT", fontSize = 12.sp)
-                    }
+                }
+
+                Button(
+                    onClick = { showConnectDialog = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E2E3E)),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF45455D)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Text("Advanced", fontSize = 12.sp, color = Color.White)
                 }
             }
         }
@@ -647,35 +635,52 @@ fun QuackGuideButton(
     onLongPress: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // 1.0 Hz = 1000ms period (500ms cycle), 3.5 Hz = ~280ms period (140ms cycle)
-    val blinkDuration = when (controllerState) {
-        ControllerState.RECONNECTING -> 500 // Slow pulse ~1.0 Hz
-        ControllerState.PAIRING -> 140      // Fast sync flash ~3.5 Hz
-        else -> 1000
+    val alpha = when (controllerState) {
+        ControllerState.CONNECTED -> 1.0f
+        ControllerState.OFF -> 0.35f
+        ControllerState.PAIRING -> {
+            androidx.compose.runtime.key(ControllerState.PAIRING) {
+                val infiniteTransition = rememberInfiniteTransition(label = "PairingFastFlash")
+                val animAlpha by infiniteTransition.animateFloat(
+                    initialValue = 0.1f,
+                    targetValue = 1.0f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 120, easing = LinearEasing),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "FastFlashAlpha"
+                )
+                animAlpha
+            }
+        }
+        ControllerState.RECONNECTING -> {
+            androidx.compose.runtime.key(ControllerState.RECONNECTING) {
+                val infiniteTransition = rememberInfiniteTransition(label = "ReconnectingSlowPulse")
+                val animAlpha by infiniteTransition.animateFloat(
+                    initialValue = 0.2f,
+                    targetValue = 1.0f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 500, easing = LinearEasing),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "SlowPulseAlpha"
+                )
+                animAlpha
+            }
+        }
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "QuackGuideBlink")
-    val alpha by infiniteTransition.animateFloat(
-        initialValue = 0.15f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = blinkDuration, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "AlphaAnimation"
-    )
-
-    val buttonAlpha = when (controllerState) {
-        ControllerState.CONNECTED -> 1.0f
-        ControllerState.OFF -> 0.25f
-        ControllerState.RECONNECTING, ControllerState.PAIRING -> alpha
+    val borderWidth = when (controllerState) {
+        ControllerState.OFF -> 0.dp
+        ControllerState.CONNECTED -> 3.dp
+        ControllerState.PAIRING, ControllerState.RECONNECTING -> 2.dp
     }
 
     val ringColor = when (controllerState) {
         ControllerState.CONNECTED -> Color(0xFF00E676)
         ControllerState.PAIRING -> Color(0xFFFFD54F)
         ControllerState.RECONNECTING -> Color(0xFF4FC3F7)
-        ControllerState.OFF -> Color(0xFF55556A)
+        ControllerState.OFF -> Color.Transparent
     }
 
     val bgColor = when (controllerState) {
@@ -690,10 +695,14 @@ fun QuackGuideButton(
             .size(54.dp)
             .clip(CircleShape)
             .background(bgColor)
-            .border(
-                width = if (controllerState == ControllerState.CONNECTED) 3.dp else 2.dp,
-                color = ringColor.copy(alpha = buttonAlpha),
-                shape = CircleShape
+            .then(
+                if (borderWidth > 0.dp && ringColor != Color.Transparent) {
+                    Modifier.border(
+                        width = borderWidth,
+                        color = ringColor.copy(alpha = alpha),
+                        shape = CircleShape
+                    )
+                } else Modifier
             )
             .pointerInput(controllerState) {
                 detectTapGestures(
@@ -705,7 +714,7 @@ fun QuackGuideButton(
     ) {
         PixelDuckIcon(
             size = 32.dp,
-            modifier = Modifier.graphicsLayer(alpha = buttonAlpha)
+            modifier = Modifier.graphicsLayer(alpha = alpha)
         )
     }
 }

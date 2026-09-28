@@ -206,6 +206,19 @@ class BleGamepadServer(private val context: Context) {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                     val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
                     DebugLogManager.i(TAG, "Bond state changed for ${device?.name ?: device?.address}: $bondState")
+                    if (bondState == BluetoothDevice.BOND_BONDED) {
+                        startAdvertising()
+                    }
+                }
+                BluetoothDevice.ACTION_PAIRING_REQUEST -> {
+                    val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                    val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, -1)
+                    DebugLogManager.i(TAG, "Pairing request from ${device?.name ?: device?.address}, variant=$variant. Auto-confirming pairing...")
+                    try {
+                        device?.setPairingConfirmation(true)
+                    } catch (e: Exception) {
+                        DebugLogManager.w(TAG, "Could not setPairingConfirmation: ${e.message}")
+                    }
                 }
             }
         }
@@ -231,13 +244,14 @@ class BleGamepadServer(private val context: Context) {
             DebugLogManager.i(TAG, "GATT onConnectionStateChange: device=${device?.name ?: device?.address}, status=$status, newState=$newState")
             
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                // Host rejected bond or encryption failed (The "Forget" asymmetry problem)
-                DebugLogManager.w(TAG, "Connection failure status=$status. Clearing stale bond for ${device?.address}...")
-                device?.let { unpairDevice(it) }
+                DebugLogManager.w(TAG, "Connection failure status=$status for ${device?.address}")
+                if (_isConnected.value && connectedDevice?.address == device?.address) {
+                    device?.let { unpairDevice(it) }
+                }
 
                 stateTimeoutJob?.cancel()
                 _controllerState.value = ControllerState.PAIRING
-                _connectionStatus.value = "Auth failed - Pair again"
+                _connectionStatus.value = "Pairing / Sync"
                 startAdvertising()
                 return
             }
@@ -252,9 +266,7 @@ class BleGamepadServer(private val context: Context) {
                     DebugLogManager.i(TAG, "BLE GATT CONNECTED: ${device?.name ?: device?.address}")
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    if (connectedDevice?.address == device?.address) {
-                        connectedDevice = null
-                    }
+                    connectedDevice = null
                     _isConnected.value = false
                     _controllerState.value = ControllerState.OFF
                     _connectionStatus.value = "Disconnected"
@@ -432,6 +444,7 @@ class BleGamepadServer(private val context: Context) {
             addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
         }
         context.registerReceiver(discoveryReceiver, filter)
 
@@ -739,9 +752,9 @@ class BleGamepadServer(private val context: Context) {
 
         // 2 minutes pairing timeout -> Sleep/OFF mode
         stateTimeoutJob = scope.launch {
-            delay(120_000L)
+            delay(300_000L)
             if (_controllerState.value == ControllerState.PAIRING) {
-                DebugLogManager.i(TAG, "Pairing timeout (2m). Powering down advertisement.")
+                DebugLogManager.i(TAG, "Pairing timeout (5m). Powering down advertisement.")
                 stopAdvertising()
                 stopDiscovery()
                 _controllerState.value = ControllerState.OFF
@@ -771,12 +784,18 @@ class BleGamepadServer(private val context: Context) {
     }
 
     fun disconnectDevice() {
+        stateTimeoutJob?.cancel()
         val dev = connectedDevice
         if (dev != null && gattServer != null) {
-            gattServer?.cancelConnection(dev)
+            try {
+                gattServer?.cancelConnection(dev)
+            } catch (e: Exception) {
+                DebugLogManager.e(TAG, "Error cancelling connection", e)
+            }
         }
         connectedDevice = null
         _isConnected.value = false
+        _controllerState.value = ControllerState.OFF
         _connectionStatus.value = "Disconnected"
     }
 
