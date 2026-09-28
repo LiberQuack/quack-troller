@@ -119,6 +119,7 @@ class DebugHttpServer(
             path == "/send_report" && method == "POST" -> handleSendReport(body)
             path == "/button" && method == "POST" -> handleButton(body)
             path == "/stick" && method == "POST" -> handleStick(body)
+            path == "/connect" && method == "POST" -> handleConnect(body)
             path == "/disconnect" && method == "POST" -> handleDisconnect()
             path == "/guide_button" && method == "POST" -> handleGuideButton(body)
             path == "/clear_bonds" && method == "POST" -> handleClearBonds()
@@ -433,6 +434,35 @@ class DebugHttpServer(
         return JSONObject().apply {
             put("success", true)
             put("message", "Cleared all bonded devices via reflection")
+        }.toString()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleConnect(body: String): String {
+        val targetAddr = try {
+            JSONObject(body).optString("address", "").trim()
+        } catch (_: Exception) { "" }
+
+        val targetDev = if (targetAddr.isNotEmpty()) {
+            bleServer.adapter?.getRemoteDevice(targetAddr)
+        } else {
+            bleServer.getBondedDevices().firstOrNull()
+        }
+
+        if (targetDev == null) {
+            return JSONObject().apply {
+                put("success", false)
+                put("error", "No device found for address: $targetAddr")
+            }.toString()
+        }
+
+        val success = bleServer.connectToDevice(targetDev)
+        return JSONObject().apply {
+            put("success", success)
+            put("device", JSONObject().apply {
+                put("name", targetDev.name ?: "Unknown")
+                put("address", targetDev.address)
+            })
         }.toString()
     }
 
