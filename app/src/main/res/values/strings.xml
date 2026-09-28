@@ -1,3 +1,4 @@
 <resources>
-    <string name="app_name">BT Gamepad</string>
+    <string name="app_name">Xbox Controller</string>
+    <string name="accessibility_desc">Automatically confirms Bluetooth pairing dialogs for seamless controller connection.</string>
 </resources>

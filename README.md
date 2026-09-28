@@ -1,18 +1,29 @@
 # Quack-Troller 🎮
 
-A low-latency, full-featured virtual Bluetooth HID Gamepad for Android built with Jetpack Compose. It turns your Android device (e.g. Galaxy Z Fold 5) into a native hardware Bluetooth controller recognized directly by Linux, Windows, macOS, and gaming consoles without requiring custom client software on the host.
+A low-latency, full-featured virtual Bluetooth Low Energy (BLE HOGP) Gamepad for Android built with Jetpack Compose. It turns your Android device (e.g. Galaxy Z Fold 5) into a native hardware Bluetooth controller recognized directly by Linux, Windows, macOS, Android, and gaming consoles without requiring custom client software on the host.
 
 ---
 
 ## ✨ Features
 
-- **Native Bluetooth HID Device Profile**: Registers via Android's `BluetoothHidDevice` API with `SUBCLASS2_JOYSTICK` and low-latency guaranteed L2CAP Quality of Service (QoS). The host OS recognizes it as a true hardware input joystick (`/dev/input/jsX` & `/dev/input/eventX` on Linux).
-- **Streamlined Bluetooth Connection Management (Two-Way)**:
-  - **Paired Hosts & Available Devices**: The connection dialog features tabs for **Paired** devices and **Available Nearby** devices (via active Bluetooth inquiry scan), allowing direct pairing and connection from inside the app.
-  - **Make Discoverable (2m)**: Dedicated button triggers Android's discoverable mode without leaving the app so your PC can discover and connect to the phone immediately.
-  - **Automatic Bluetooth Renaming**: Automatically renames the Bluetooth adapter to `Joystick - <Friendly Model>` (e.g. `Joystick - Fold 5`) on app startup, displaying the active name in a read-only badge, and restores the original name automatically on shutdown.
-  - **Status Indicator**: Live state badge (Connected / Ready for host / Disconnected).
-  - **One-Tap Reconnect & Disconnect**: Quick buttons to initiate or drop HID sessions.
+- **BLE HOGP (HID over GATT Profile)**:
+  - Implements genuine Human Interface Device Profile over Bluetooth Low Energy.
+  - **Device Information Service (`0x180A`)**: Spoofs Vendor ID `0x045E` (Microsoft) and Product ID `0x02FD` (Xbox Wireless Controller) with Manufacturer Name `"Microsoft"`.
+  - **Battery Service (`0x180F`)**: Battery Level reporting (`100%`).
+  - **HOGP Service (`0x1812`)**: HID Info, Gamepad Report Map, Control Point, Protocol Mode, and Input Report notifications (`0x2A4D`) with CCCD (`0x2902`) and Report Reference (`0x2908`).
+  - **Gamepad BLE Advertising**: Broadcasts with Appearance `0x03C4` (Gamepad) and `ADVERTISE_MODE_LOW_LATENCY` for instant recognition with a controller icon on host PCs.
+- **Xbox-Style Header Icon with 8-Bit Pixel Duck**:
+  - Centralized circular button reminiscent of the Xbox guide button.
+  - Features an authentic 8-bit retro pixel art duck.
+  - **Blinks** when discoverable / advertising.
+  - Clicking the duck or the refresh button re-triggers discoverability and BLE scanning.
+  - **Connected State & Auto-Dismiss**: When a host connects, the border transforms into a solid glowing green indicator for **1.5 seconds**, then automatically dismisses the dialog.
+- **Unified Merged Device List**:
+  - Single scrollable list merging **Paired Hosts** at the top and **Available Nearby** hosts at the bottom.
+- **Auto-Pair Accessibility Service**:
+  - Background accessibility service automatically handles and confirms OS Bluetooth pairing dialogs ("Pair", "Parear", "Conectar", OK) without interrupting gameplay.
+- **Automatic Bluetooth Renaming**:
+  - Automatically derives friendly model name (e.g. `Fold 5`) and sets Bluetooth name to `Xbox Gamepad` (or friendly identifier) during controller usage, restoring original name on shutdown.
 - **Complete Gamepad Controls**:
   - **D-Pad (Directional Pad)**: Digital Forward (▲), Backward (▼), Left (◀), and Right (▶) inputs.
   - **Dual Analog Thumbsticks**: Draggable left and right thumbsticks with deadzone normalization and clickable **L3** / **R3** stick clicks.
@@ -20,9 +31,8 @@ A low-latency, full-featured virtual Bluetooth HID Gamepad for Android built wit
   - **Shoulder Bumpers**: Digital **LB** and **RB**.
   - **Trigger Controls**: Dedicated **LT** and **RT** triggers (dual-mode: digital button click + full analog brake/accelerator axis sweep).
   - **System Buttons**: **SELECT**, **START**, and **MODE** (Home).
-- **Embedded Dev / Debug Mode HTTP REST API**:
-  - Runs an in-app multi-threaded HTTP server on port `8080` over WiFi.
-  - Query device status, scan for nearby hosts, toggle announced names, view buffered logs, programmatically tap buttons, and deflect analog sticks.
+- **Embedded Dev / Debug Mode HTTP REST API (Port 8080)**:
+  - Multi-threaded REST API over WiFi to query status, view logs, trigger discovery/advertising, and dispatch synthetic gamepad inputs.
 
 ---
 
@@ -41,10 +51,10 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk ./gradlew assembleDebug
 adb -s <DEVICE_IP_OR_SERIAL> install --user 0 -r app/build/outputs/apk/debug/app-debug.apk
 
 # Example:
-adb -s 192.168.15.27:36071 install --user 0 -r app/build/outputs/apk/debug/app-debug.apk
+adb -s RFCW712NTZV install --user 0 -r app/build/outputs/apk/debug/app-debug.apk
 
 # 3. Launch MainActivity
-adb -s 192.168.15.27:36071 shell am start -n com.example.btgamepad/.MainActivity
+adb -s RFCW712NTZV shell am start -n com.example.btgamepad/.MainActivity
 ```
 
 ---
@@ -52,18 +62,16 @@ adb -s 192.168.15.27:36071 shell am start -n com.example.btgamepad/.MainActivity
 ## 📱 In-App Controls & Connection
 
 1. **Launch the App**: Grant requested Bluetooth permissions (`BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_SCAN`).
-2. **Status Indicator**:
-   - 🟢 **Green**: Connected to host device.
-   - 🟡 **Yellow**: SDP record registered and ready for connection.
-   - 🔴 **Red**: Bluetooth disconnected or stopped.
-3. **Connecting from Phone to PC**:
-   - Tap **Connect BT** in the top action bar to open the devices dialog.
-   - Choose a host from the **Paired** tab, or switch to **Available** and tap **Scan Now** to find nearby discoverable computers, then tap **Pair & Connect**.
-4. **Connecting from PC to Phone**:
-   - Tap **Make Discoverable (2m)** in the connection dialog.
-   - On the PC, scan for Bluetooth devices. You will see `Joystick - <Friendly Model>` (e.g. `Joystick - Fold 5`). Click connect; Android's HID service accepts the incoming connection.
-5. **Bluetooth Name Display**:
-   - A read-only pill badge in the top bar displays `BT: Joystick - <Friendly Model>` (e.g. `BT: Joystick - Fold 5`). When the app is closed, the original device name is restored automatically.
+2. **Centralized 8-Bit Duck Button**:
+   - Central Xbox-style circular duck button in the connection dialog header.
+   - Pulses/blinks while discoverable and advertising BLE gamepad services.
+   - Turns solid glowing green upon successful host connection for 1.5 seconds, then auto-closes.
+3. **Connecting from PC**:
+   - On the PC, open Bluetooth settings.
+   - Scan for nearby devices. You will see **Xbox Gamepad** with a joystick/gamepad icon.
+   - Click pair/connect. The host OS pairs seamlessly.
+4. **Auto-Pair Accessibility Service**:
+   - Tap "Auto-Pair Service" at the bottom of the dialog to open Android Accessibility settings and enable the service for automated pairing dialog confirmation.
 
 ---
 
@@ -97,4 +105,28 @@ The app broadcasts standard 8-byte HID gamepad reports:
 When the app is open and connected to the local network, you can interact with it via HTTP REST endpoints at `http://<PHONE_IP>:8080`:
 
 | Method | Endpoint | Description | Example Request Body |
-| :--- | :--- | :--- | :--- |\n| `GET` | `/status` | Connection state, registration, adapter name, bonded hosts, report stats | None |\n| `GET` | `/discovered` | List nearby discovered Bluetooth devices from active scan | None |\n| `POST` | `/scan` | Start or stop Bluetooth inquiry scan | `{\"action\": \"start\"}` or `{\"action\": \"stop\"}` |\n| `POST` | `/rename` | Set or restore announced Bluetooth name | `{\"action\": \"set\", \"name\": \"Android Joystick\"}` or `{\"action\": \"restore\"}` |\n| `GET` | `/logs?limit=50` | In-memory ring buffer debug logs | None |\n| `POST` | `/button` | Tap, press, or release a button | `{\"button\": \"A\", \"tapMs\": 100}` or `{\"button\": \"LT\", \"pressed\": true}` |\n| `POST` | `/stick` | Deflect analog stick (`-1.0` to `1.0`) | `{\"stick\": \"left\", \"x\": 1.0, \"y\": 0.0}` |\n| `POST` | `/connect` | Connect HID to a target host | `{\"address\": \"14:75:5B:C0:1B:46\"}` |\n| `POST` | `/pair` | Initiate pairing and connection with host | `{\"address\": \"14:75:5B:C0:1B:46\"}` |\n| `POST` | `/disconnect` | Disconnect current HID session | `{}` |\n| `POST` | `/send_report` | Send arbitrary 8-byte gamepad report | `{\"buttons\": 1, \"lx\": 0.5, \"lt\": 1.0}` |\n| `POST` | `/clear_logs` | Clear in-memory log buffer | `{}` |\n\n---\n\n## 🐧 Linux Verification\n\nVerify gamepad input recognition on Linux using `jstest` or `evtest`:\n\n```bash\n# High-level joystick interface\njstest --event /dev/input/js0\n\n# Low-level evdev interface\nevtest /dev/input/eventX\n```\n
+| :--- | :--- | :--- | :--- |
+| `GET` | `/status` | Connection state, advertising, device info, bonded hosts, report stats | None |
+| `GET` | `/discovered` | List nearby discovered Bluetooth devices from active scan | None |
+| `POST` | `/scan` | Start or stop Bluetooth inquiry scan | `{"action": "start"}` or `{"action": "stop"}` |
+| `POST` | `/advertise` | Start or stop BLE advertising | `{"action": "start"}` or `{"action": "stop"}` |
+| `GET` | `/logs?limit=50` | In-memory ring buffer debug logs | None |
+| `POST` | `/button` | Tap, press, or release a button | `{"button": "A", "tapMs": 100}` or `{"button": "LT", "pressed": true}` |
+| `POST` | `/stick` | Deflect analog stick (`-1.0` to `1.0`) | `{"stick": "left", "x": 1.0, "y": 0.0}` |
+| `POST` | `/disconnect` | Disconnect current BLE session | `{}` |
+| `POST` | `/send_report` | Send arbitrary 8-byte gamepad report | `{"buttons": 1, "lx": 0.5, "lt": 1.0}` |
+| `POST` | `/clear_logs` | Clear in-memory log buffer | `{}` |
+
+---
+
+## 🐧 Linux Verification
+
+Verify gamepad input recognition on Linux using `jstest` or `evtest`:
+
+```bash
+# High-level joystick interface
+jstest --event /dev/input/js0
+
+# Low-level evdev interface
+evtest /dev/input/eventX
+```
