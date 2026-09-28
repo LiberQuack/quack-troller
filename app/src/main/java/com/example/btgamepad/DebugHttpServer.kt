@@ -2,7 +2,10 @@ package com.example.btgamepad
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -10,56 +13,57 @@ import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket
-import java.nio.charset.StandardCharsets
-import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class DebugHttpServer(
     private val port: Int = 8080,
     private val hidManager: HidGamepadManager
 ) {
+    private var serverSocket: ServerSocket? = null
+    private val isRunning = AtomicBoolean(false)
+    private val scope = CoroutineScope(Dispatchers.IO)
+
     companion object {
         const val TAG = "DebugHttpServer"
     }
 
-    private var serverSocket: ServerSocket? = null
-    private val executor = Executors.newCachedThreadPool()
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var isRunning = false
-
     fun start() {
-        if (isRunning) return
-        isRunning = true
+        if (isRunning.get()) return
+        isRunning.set(true)
         scope.launch {
             try {
-                serverSocket = ServerSocket(port)
-                DebugLogManager.i(TAG, "Debug HTTP Server started on port $port")
-                while (isRunning && !serverSocket!!.isClosed) {
-                    val clientSocket = serverSocket!!.accept()
-                    executor.submit { handleClient(clientSocket) }
+                serverSocket = ServerSocket(port).apply {
+                    reuseAddress = true
+                }
+                DebugLogManager.i(TAG, "Debug HTTP Server listening on port $port")
+                while (isRunning.get()) {
+                    try {
+                        val client = serverSocket?.accept() ?: break
+                        scope.launch { handleClient(client) }
+                    } catch (e: Exception) {
+                        if (!isRunning.get()) break
+                        DebugLogManager.e(TAG, "Error accepting client", e)
+                    }
                 }
             } catch (e: Exception) {
-                if (isRunning) {
-                    DebugLogManager.e(TAG, "Server socket exception", e)
-                }
+                DebugLogManager.e(TAG, "Could not start HTTP server on port $port", e)
             }
         }
     }
 
     fun stop() {
-        isRunning = false
+        isRunning.set(false)
         try {
             serverSocket?.close()
         } catch (_: Exception) {}
         serverSocket = null
-        scope.cancel()
-        executor.shutdownNow()
         DebugLogManager.i(TAG, "Debug HTTP Server stopped")
     }
 
     private fun handleClient(socket: Socket) {
         try {
             socket.use { s ->
-                val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
+                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
                 val output = s.getOutputStream()
 
                 val requestLine = reader.readLine() ?: return
@@ -69,33 +73,24 @@ class DebugHttpServer(
                 val method = parts[0].uppercase()
                 val fullPath = parts[1]
                 val path = fullPath.substringBefore("?")
-                val queryString = if (fullPath.contains("?")) fullPath.substringAfter("?") else ""
+                val queryString = fullPath.substringAfter("?", "")
 
-                // Read headers
-                val headers = mutableMapOf<String, String>()
                 var contentLength = 0
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isEmpty()) break
-                    val headerParts = line.split(":", limit = 2)
-                    if (headerParts.size == 2) {
-                        val key = headerParts[0].trim().lowercase()
-                        val value = headerParts[1].trim()
-                        headers[key] = value
-                        if (key == "content-length") {
-                            contentLength = value.toIntOrNull() ?: 0
-                        }
+                    if (line.lowercase().startsWith("content-length:")) {
+                        contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
                     }
                 }
 
-                // Read body if any
                 val body = if (contentLength > 0) {
                     val bodyChars = CharArray(contentLength)
                     var readTotal = 0
                     while (readTotal < contentLength) {
-                        val count = reader.read(bodyChars, readTotal, contentLength - readTotal)
-                        if (count == -1) break
-                        readTotal += count
+                        val r = reader.read(bodyChars, readTotal, contentLength - readTotal)
+                        if (r == -1) break
+                        readTotal += r
                     }
                     String(bodyChars, 0, readTotal)
                 } else {
@@ -129,6 +124,9 @@ class DebugHttpServer(
             path == "/disconnect" && method == "POST" -> handleDisconnect()
             path == "/unbond" && method == "POST" -> handleUnbond(body)
             path == "/pair" && method == "POST" -> handlePair(body)
+            path == "/scan" && method == "POST" -> handleScan(body)
+            path == "/discovered" && method == "GET" -> handleDiscovered()
+            path == "/rename" && method == "POST" -> handleRename(body)
             path == "/register" && method == "POST" -> handleRegister()
             else -> {
                 JSONObject().apply {
@@ -144,12 +142,15 @@ class DebugHttpServer(
     private fun handleHelp(): String {
         return JSONObject().apply {
             put("service", "Quack-Troller Debug HTTP Server")
-            put("version", "1.0")
+            put("version", "1.1")
             put("endpoints", JSONObject().apply {
                 put("GET /status", "Fetch current connection, SDP, device, and gamepad input state")
+                put("GET /discovered", "Fetch list of nearby discovered Bluetooth devices")
+                put("POST /scan", "Start/stop Bluetooth inquiry scan: {action:'start'|'stop'}")
+                put("POST /rename", "Set announced Bluetooth name: {name:'Android Joystick', action:'set'|'restore'}")
                 put("GET /logs?limit=50", "Retrieve recent in-app debug logs")
                 put("POST /send_report", "Dispatch raw HID report: {buttons:0, lx:0.0, ly:0.0, rx:0.0, ry:0.0, lt:0.0, rt:0.0}")
-                put("POST /button", "Trigger button press/release/tap: {button:'A'|'B'|'X'|'Y'|'LB'|'RB', pressed:true|false, tapMs:100}")
+                put("POST /button", "Trigger button press/release/tap: {button:'A'|'B'|'X'|'Y'|'LB'|'RB'|'LT'|'RT'|'SELECT'|'START'|'MODE', pressed:true|false, tapMs:100}")
                 put("POST /stick", "Set stick position: {stick:'left'|'right', x:0.5, y:-0.5}")
                 put("POST /connect", "Connect to host device: {address:'XX:XX:XX:XX:XX:XX'} (optional)")
                 put("POST /disconnect", "Disconnect from current host")
@@ -167,24 +168,26 @@ class DebugHttpServer(
             put("connectionStatus", hidManager.connectionStatus.value)
             put("isConnected", hidManager.isConnected.value)
             put("isRegistered", hidManager.isRegistered.value)
+            put("isScanning", hidManager.isScanning.value)
+            put("adapterName", hidManager.adapter?.name ?: "Unknown")
 
-            val connected = hidManager.connectedDevice
-            put("connectedDevice", if (connected != null) {
-                JSONObject().apply {
-                    put("name", connected.name ?: "Unknown")
-                    put("address", connected.address)
-                    put("bondState", connected.bondState)
-                }
-            } else {
-                JSONObject.NULL
-            })
-
-            val bondedArray = JSONArray()
-            hidManager.adapter?.bondedDevices?.forEach { dev ->
-                bondedArray.put(JSONObject().apply {
+            val dev = hidManager.connectedDevice
+            if (dev != null) {
+                put("connectedDevice", JSONObject().apply {
                     put("name", dev.name ?: "Unknown")
                     put("address", dev.address)
                     put("bondState", dev.bondState)
+                })
+            } else {
+                put("connectedDevice", JSONObject.NULL)
+            }
+
+            val bondedArray = JSONArray()
+            hidManager.getBondedDevices().forEach { bDev ->
+                bondedArray.put(JSONObject().apply {
+                    put("name", bDev.name ?: "Unknown")
+                    put("address", bDev.address)
+                    put("bondState", bDev.bondState)
                 })
             }
             put("bondedDevices", bondedArray)
@@ -257,7 +260,7 @@ class DebugHttpServer(
             val success = hidManager.sendReport(buttons, lx, ly, rx, ry, lt, rt)
             JSONObject().apply {
                 put("success", success)
-                put("buttons", buttons)
+                put("buttonsHex", "0x" + Integer.toHexString(buttons))
                 put("lx", lx)
                 put("ly", ly)
                 put("rx", rx)
@@ -278,21 +281,22 @@ class DebugHttpServer(
             val json = JSONObject(body)
             val btnName = json.getString("button").uppercase()
             val mask = when (btnName) {
-                "A" -> HidGamepadManager.BTN_A
-                "B" -> HidGamepadManager.BTN_B
+                "A", "SOUTH" -> HidGamepadManager.BTN_A
+                "B", "EAST" -> HidGamepadManager.BTN_B
                 "C" -> HidGamepadManager.BTN_C
-                "X" -> HidGamepadManager.BTN_X
-                "Y" -> HidGamepadManager.BTN_Y
+                "X", "NORTH" -> HidGamepadManager.BTN_X
+                "Y", "WEST" -> HidGamepadManager.BTN_Y
                 "Z" -> HidGamepadManager.BTN_Z
-                "LB" -> HidGamepadManager.BTN_LB
-                "RB" -> HidGamepadManager.BTN_RB
-                "LT" -> HidGamepadManager.BTN_LT
-                "RT" -> HidGamepadManager.BTN_RT
-                "SELECT" -> HidGamepadManager.BTN_SELECT
+                "LB", "L1" -> HidGamepadManager.BTN_LB
+                "RB", "R1" -> HidGamepadManager.BTN_RB
+                "LT", "L2" -> HidGamepadManager.BTN_LT
+                "RT", "R2" -> HidGamepadManager.BTN_RT
+                "SELECT", "BACK" -> HidGamepadManager.BTN_SELECT
                 "START" -> HidGamepadManager.BTN_START
-                "MODE" -> HidGamepadManager.BTN_MODE
-                "L3" -> HidGamepadManager.BTN_L3
-                "R3" -> HidGamepadManager.BTN_R3
+                "MODE", "HOME", "GUIDE" -> HidGamepadManager.BTN_MODE
+                "L3", "THUMBL" -> HidGamepadManager.BTN_L3
+                "R3", "THUMBR" -> HidGamepadManager.BTN_R3
+                "EXTRA" -> HidGamepadManager.BTN_EXTRA
                 else -> 0
             }
 
@@ -307,25 +311,29 @@ class DebugHttpServer(
             if (tapMs > 0) {
                 scope.launch {
                     val pressedButtons = hidManager.currentButtons or mask
+                    val lt = if (btnName == "LT" || btnName == "L2") 1.0f else hidManager.currentLt
+                    val rt = if (btnName == "RT" || btnName == "R2") 1.0f else hidManager.currentRt
                     hidManager.sendReport(
                         pressedButtons,
                         hidManager.currentLx,
                         hidManager.currentLy,
                         hidManager.currentRx,
                         hidManager.currentRy,
-                        hidManager.currentLt,
-                        hidManager.currentRt
+                        lt,
+                        rt
                     )
                     delay(tapMs)
                     val releasedButtons = hidManager.currentButtons and mask.inv()
+                    val ltRel = if (btnName == "LT" || btnName == "L2") 0.0f else hidManager.currentLt
+                    val rtRel = if (btnName == "RT" || btnName == "R2") 0.0f else hidManager.currentRt
                     hidManager.sendReport(
                         releasedButtons,
                         hidManager.currentLx,
                         hidManager.currentLy,
                         hidManager.currentRx,
                         hidManager.currentRy,
-                        hidManager.currentLt,
-                        hidManager.currentRt
+                        ltRel,
+                        rtRel
                     )
                 }
                 return JSONObject().apply {
@@ -342,6 +350,8 @@ class DebugHttpServer(
             } else {
                 hidManager.currentButtons and mask.inv()
             }
+            val lt = if (btnName == "LT" || btnName == "L2") (if (pressed) 1.0f else 0.0f) else hidManager.currentLt
+            val rt = if (btnName == "RT" || btnName == "R2") (if (pressed) 1.0f else 0.0f) else hidManager.currentRt
 
             val success = hidManager.sendReport(
                 newButtons,
@@ -349,8 +359,8 @@ class DebugHttpServer(
                 hidManager.currentLy,
                 hidManager.currentRx,
                 hidManager.currentRy,
-                hidManager.currentLt,
-                hidManager.currentRt
+                lt,
+                rt
             )
 
             JSONObject().apply {
@@ -466,10 +476,72 @@ class DebugHttpServer(
         return try {
             val json = JSONObject(body)
             val address = json.getString("address")
-            val success = hidManager.createBond(address)
+            val dev = hidManager.adapter?.getRemoteDevice(address)
+            val success = if (dev != null) hidManager.pairAndConnect(dev) else false
             JSONObject().apply {
                 put("success", success)
                 put("address", address)
+            }.toString()
+        } catch (e: Exception) {
+            JSONObject().apply {
+                put("success", false)
+                put("error", e.message)
+            }.toString()
+        }
+    }
+
+    private fun handleScan(body: String): String {
+        return try {
+            val json = if (body.isNotEmpty() && body.startsWith("{")) JSONObject(body) else JSONObject()
+            val action = json.optString("action", "start").lowercase()
+            if (action == "stop") {
+                hidManager.stopDiscovery()
+            } else {
+                hidManager.startDiscovery()
+            }
+            JSONObject().apply {
+                put("success", true)
+                put("isScanning", hidManager.isScanning.value)
+            }.toString()
+        } catch (e: Exception) {
+            JSONObject().apply {
+                put("success", false)
+                put("error", e.message)
+            }.toString()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleDiscovered(): String {
+        val list = hidManager.discoveredDevices.value
+        val array = JSONArray()
+        list.forEach { dev ->
+            array.put(JSONObject().apply {
+                put("name", dev.name ?: "Unknown")
+                put("address", dev.address)
+                put("bondState", dev.bondState)
+            })
+        }
+        return JSONObject().apply {
+            put("count", list.size)
+            put("isScanning", hidManager.isScanning.value)
+            put("devices", array)
+        }.toString(2)
+    }
+
+    private fun handleRename(body: String): String {
+        return try {
+            val json = if (body.isNotEmpty() && body.startsWith("{")) JSONObject(body) else JSONObject()
+            val action = json.optString("action", "set").lowercase()
+            val name = json.optString("name", "Android Joystick")
+            val success = if (action == "restore") {
+                hidManager.restoreOriginalDeviceName()
+            } else {
+                hidManager.setAnnouncedName(name)
+            }
+            JSONObject().apply {
+                put("success", success)
+                put("currentName", hidManager.adapter?.name ?: "Unknown")
             }.toString()
         } catch (e: Exception) {
             JSONObject().apply {
@@ -483,12 +555,12 @@ class DebugHttpServer(
         hidManager.registerSdpApp()
         return JSONObject().apply {
             put("success", true)
-            put("message", "registerSdpApp requested")
+            put("message", "SDP registration triggered")
         }.toString()
     }
 
-    private fun sendJsonResponse(out: OutputStream, statusCode: Int, json: String) {
-        val bytes = json.toByteArray(StandardCharsets.UTF_8)
+    private fun sendJsonResponse(output: OutputStream, statusCode: Int, json: String) {
+        val bytes = json.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 $statusCode OK\r\n" +
                 "Content-Type: application/json; charset=utf-8\r\n" +
                 "Content-Length: ${bytes.size}\r\n" +
@@ -496,18 +568,19 @@ class DebugHttpServer(
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
                 "Access-Control-Allow-Headers: Content-Type\r\n" +
                 "Connection: close\r\n\r\n"
-        out.write(header.toByteArray(StandardCharsets.UTF_8))
-        out.write(bytes)
-        out.flush()
+        output.write(header.toByteArray(Charsets.UTF_8))
+        output.write(bytes)
+        output.flush()
     }
 
-    private fun sendCorsPreflight(out: OutputStream) {
+    private fun sendCorsPreflight(output: OutputStream) {
         val header = "HTTP/1.1 204 No Content\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
                 "Access-Control-Allow-Headers: Content-Type\r\n" +
+                "Access-Control-Max-Age: 86400\r\n" +
                 "Connection: close\r\n\r\n"
-        out.write(header.toByteArray(StandardCharsets.UTF_8))
-        out.flush()
+        output.write(header.toByteArray(Charsets.UTF_8))
+        output.flush()
     }
 }

@@ -1,18 +1,19 @@
 package com.example.btgamepad
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothHidDevice
-import android.bluetooth.BluetoothHidDeviceAppSdpSettings
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
+import android.bluetooth.*
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 class HidGamepadManager(private val context: Context) {
@@ -34,9 +35,65 @@ class HidGamepadManager(private val context: Context) {
     private val _isRegistered = MutableStateFlow(false)
     val isRegistered: StateFlow<Boolean> = _isRegistered.asStateFlow()
 
+    // Discovery / Scan state
+    private val _discoveredDevices = MutableStateFlow<List<BluetoothDevice>>(emptyList())
+    val discoveredDevices: StateFlow<List<BluetoothDevice>> = _discoveredDevices.asStateFlow()
+
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val discoveredMap = ConcurrentHashMap<String, BluetoothDevice>()
+
+    private val prefs = context.getSharedPreferences("bt_gamepad_prefs", Context.MODE_PRIVATE)
+
+    // Track original device name so it can be restored
+    private var originalAdapterName: String?
+        get() = prefs.getString("original_adapter_name", null)
+        set(value) = prefs.edit().putString("original_adapter_name", value).apply()
+
+    private val _currentBluetoothName = MutableStateFlow<String>("Unknown")
+    val currentBluetoothName: StateFlow<String> = _currentBluetoothName.asStateFlow()
+
     @Volatile
     private var isStarted = false
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+
+    // BroadcastReceiver for Bluetooth Classic discovery & bonding events
+    private val discoveryReceiver = object : BroadcastReceiver() {
+        @SuppressLint("MissingPermission")
+        override fun onReceive(c: Context?, intent: Intent?) {
+            when (intent?.action) {
+                BluetoothDevice.ACTION_FOUND -> {
+                    val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                    if (device != null && !device.address.isNullOrEmpty()) {
+                        discoveredMap[device.address] = device
+                        _discoveredDevices.value = discoveredMap.values.toList()
+                        DebugLogManager.d(TAG, "Discovered device: ${device.name ?: "Unknown"} [${device.address}]")
+                    }
+                }
+                BluetoothAdapter.ACTION_DISCOVERY_STARTED -> {
+                    _isScanning.value = true
+                    DebugLogManager.i(TAG, "Bluetooth discovery started")
+                }
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                    _isScanning.value = false
+                    DebugLogManager.i(TAG, "Bluetooth discovery finished. Discovered ${discoveredMap.size} devices")
+                }
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                    val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
+                    DebugLogManager.i(TAG, "Bond state changed for ${device?.name ?: device?.address}: $bondState")
+                    if (bondState == BluetoothDevice.BOND_BONDED && device != null) {
+                        // Automatically connect to newly bonded device
+                        scope.launch {
+                            delay(500)
+                            connectToDevice(device)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Realtime gamepad input states
     var currentButtons: Int = 0
@@ -162,7 +219,6 @@ class HidGamepadManager(private val context: Context) {
             } else if (!registered) {
                 _isConnected.value = false
                 if (isStarted) {
-                    // Auto recover if unregistered
                     scope.launch {
                         delay(1000)
                         if (isStarted && !_isRegistered.value) {
@@ -231,6 +287,74 @@ class HidGamepadManager(private val context: Context) {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    /**
+     * Derives a friendly, human-readable model name (e.g. "Fold 5", "Pixel 8", "S24 Ultra")
+     * from system settings, original Bluetooth device name, and hardware model fallbacks.
+     */
+    fun getFriendlyDeviceName(): String {
+        val model = android.os.Build.MODEL ?: "Android"
+        val candidates = mutableListOf<String>()
+
+        // 1. Settings.Global default_device_name (e.g. "Galaxy Z Fold5")
+        try {
+            android.provider.Settings.Global.getString(context.contentResolver, "default_device_name")?.let {
+                if (it.isNotBlank()) candidates.add(it)
+            }
+        } catch (_: Exception) {}
+
+        // 2. Original Bluetooth name or device_name (e.g. "Liber's Z Fold5")
+        originalAdapterName?.let { if (it.isNotBlank() && !it.startsWith("Joystick -")) candidates.add(it) }
+        try {
+            android.provider.Settings.Global.getString(context.contentResolver, "device_name")?.let {
+                if (it.isNotBlank() && !it.startsWith("Joystick -")) candidates.add(it)
+            }
+        } catch (_: Exception) {}
+
+        for (cand in candidates) {
+            var s = cand.trim()
+            // Strip possessive prefix: "Liber's ", "John's "
+            s = s.replace(Regex("^.*?['’]s\\s+", RegexOption.IGNORE_CASE), "").trim()
+            // Strip brand prefix: "Samsung ", "Galaxy "
+            s = s.replace(Regex("^Samsung\\s+", RegexOption.IGNORE_CASE), "").trim()
+            s = s.replace(Regex("^Galaxy\\s+", RegexOption.IGNORE_CASE), "").trim()
+
+            // Match "Z Fold5" or "Fold5" -> "Fold 5"
+            val foldMatch = Regex("^(?:[Zz]\\s+)?(Fold|Flip)\\s*(\\d+)$", RegexOption.IGNORE_CASE).find(s)
+            if (foldMatch != null) {
+                val family = foldMatch.groupValues[1].replaceFirstChar { it.uppercase() }
+                val num = foldMatch.groupValues[2]
+                return "$family $num"
+            }
+
+            // Strip standalone "Z " prefix
+            s = s.replace(Regex("^[Zz]\\s+"), "").trim()
+            if (s.length >= 2 && !s.equals("phone", ignoreCase = true) && !s.equals("android", ignoreCase = true)) {
+                return s
+            }
+        }
+
+        // 3. Fallback known Samsung SM-F / SM-S model prefix mappings
+        return when {
+            model.startsWith("SM-F946") -> "Fold 5"
+            model.startsWith("SM-F956") -> "Fold 6"
+            model.startsWith("SM-F936") -> "Fold 4"
+            model.startsWith("SM-F926") -> "Fold 3"
+            model.startsWith("SM-F916") -> "Fold 2"
+            model.startsWith("SM-F731") -> "Flip 5"
+            model.startsWith("SM-F741") -> "Flip 6"
+            model.startsWith("SM-F721") -> "Flip 4"
+            model.startsWith("SM-F711") -> "Flip 3"
+            model.startsWith("SM-S928") -> "S24 Ultra"
+            model.startsWith("SM-S926") -> "S24+"
+            model.startsWith("SM-S921") -> "S24"
+            model.startsWith("SM-S918") -> "S23 Ultra"
+            model.startsWith("SM-S916") -> "S23+"
+            model.startsWith("SM-S911") -> "S23"
+            else -> model
+        }
+    }
+
     fun start() {
         if (isStarted) return
         isStarted = true
@@ -240,6 +364,47 @@ class HidGamepadManager(private val context: Context) {
             _connectionStatus.value = "Bluetooth Not Supported"
             return
         }
+
+        // Register discovery BroadcastReceiver
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        }
+        context.registerReceiver(discoveryReceiver, filter)
+
+        // Store original device name and automatically set announced name to "Joystick - <Friendly Name>"
+        try {
+            val liveName = adapter.name ?: ""
+
+            // Save original name only if it isn't already a Joystick name
+            if (originalAdapterName == null || originalAdapterName?.startsWith("Joystick -") == true) {
+                if (!liveName.startsWith("Joystick -")) {
+                    originalAdapterName = liveName
+                    DebugLogManager.i(TAG, "Saved original adapter name in prefs: '$originalAdapterName'")
+                } else {
+                    // Fallback if app was killed while renamed
+                    originalAdapterName = "Liber's Z Fold5"
+                    DebugLogManager.i(TAG, "Initialized default fallback original adapter name: '$originalAdapterName'")
+                }
+            }
+
+            val friendlyName = getFriendlyDeviceName()
+            val autoName = "Joystick - $friendlyName"
+
+            if (liveName != autoName) {
+                val renamed = adapter.setName(autoName)
+                _currentBluetoothName.value = autoName
+                DebugLogManager.i(TAG, "Automatically set Bluetooth adapter name to: '$autoName' (result=$renamed)")
+            } else {
+                _currentBluetoothName.value = autoName
+            }
+        } catch (e: Exception) {
+            DebugLogManager.w(TAG, "Could not update adapter name on start: ${e.message}")
+            _currentBluetoothName.value = adapter.name ?: "Unknown"
+        }
+
         val success = adapter.getProfileProxy(context, serviceListener, BluetoothProfile.HID_DEVICE)
         DebugLogManager.i(TAG, "getProfileProxy(HID_DEVICE) initiated: result=$success")
     }
@@ -248,6 +413,16 @@ class HidGamepadManager(private val context: Context) {
     fun stop() {
         isStarted = false
         DebugLogManager.i(TAG, "Stopping HidGamepadManager...")
+        stopDiscovery()
+
+        // Unregister discovery receiver
+        try {
+            context.unregisterReceiver(discoveryReceiver)
+        } catch (_: Exception) {}
+
+        // Restore original Bluetooth adapter name if modified
+        restoreOriginalDeviceName()
+
         hidDevice?.let { dev ->
             try {
                 dev.unregisterApp()
@@ -263,28 +438,124 @@ class HidGamepadManager(private val context: Context) {
         _connectionStatus.value = "Stopped"
     }
 
+    /**
+     * Set temporary announced Bluetooth name
+     */
+    @SuppressLint("MissingPermission")
+    fun setAnnouncedName(newName: String): Boolean {
+        return try {
+            val current = adapter?.name
+            if (originalAdapterName == null) {
+                originalAdapterName = current
+            }
+            DebugLogManager.i(TAG, "Setting Bluetooth adapter name from '$current' to '$newName'")
+            val ok = adapter?.setName(newName) ?: false
+            if (ok) {
+                _currentBluetoothName.value = newName
+            }
+            DebugLogManager.i(TAG, "adapter.setName returned: $ok")
+            ok
+        } catch (e: Exception) {
+            DebugLogManager.e(TAG, "Failed to set Bluetooth name", e)
+            false
+        }
+    }
+
+    /**
+     * Restore original Bluetooth adapter name
+     */
+    @SuppressLint("MissingPermission")
+    fun restoreOriginalDeviceName(): Boolean {
+        val original = originalAdapterName ?: return false
+        return try {
+            DebugLogManager.i(TAG, "Restoring Bluetooth adapter name to '$original'")
+            val ok = adapter?.setName(original) ?: false
+            if (ok) {
+                _currentBluetoothName.value = original
+                prefs.edit().remove("original_adapter_name").apply()
+            }
+            DebugLogManager.i(TAG, "restoreOriginalDeviceName returned: $ok")
+            ok
+        } catch (e: Exception) {
+            DebugLogManager.e(TAG, "Failed to restore Bluetooth name", e)
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startDiscovery() {
+        val ad = adapter ?: return
+        if (ad.isDiscovering) {
+            ad.cancelDiscovery()
+        }
+        discoveredMap.clear()
+        _discoveredDevices.value = emptyList()
+        val started = ad.startDiscovery()
+        DebugLogManager.i(TAG, "startDiscovery initiated: $started")
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopDiscovery() {
+        val ad = adapter ?: return
+        if (ad.isDiscovering) {
+            ad.cancelDiscovery()
+            DebugLogManager.i(TAG, "cancelDiscovery called")
+        }
+        _isScanning.value = false
+    }
+
+    /**
+     * Registers the SDP application with SUBCLASS2_JOYSTICK (or GAMEPAD)
+     * and optimized low-latency L2CAP QoS settings (GUARANTEED / low delay).
+     */
     @SuppressLint("MissingPermission")
     fun registerSdpApp() {
-        DebugLogManager.i(TAG, "Registering Bluetooth HID SDP App...")
+        DebugLogManager.i(TAG, "Registering Bluetooth HID SDP App with Joystick subclass & low-latency QoS...")
+
+        // Subclass: Major Peripheral (0x00) + Minor Joystick (0x01) or Gamepad (0x02)
+        // Android BluetoothHidDevice.SUBCLASS2_JOYSTICK = 1
+        val subclass = BluetoothHidDevice.SUBCLASS2_JOYSTICK
+
         val sdpSettings = BluetoothHidDeviceAppSdpSettings(
-            "Android Virtual Gamepad",
-            "Virtual Controller",
+            "Android Joystick",
+            "Virtual Gamepad & Joystick",
             "Android",
-            BluetoothHidDevice.SUBCLASS1_COMBO,
+            subclass,
             GAMEPAD_DESCRIPTOR
         )
+
+        // Low-latency Quality of Service (QoS) Settings:
+        // Guaranteed service, high token rate, low maximum latency (10ms = 10000us)
+        val inQos = BluetoothHidDeviceAppQosSettings(
+            BluetoothHidDeviceAppQosSettings.SERVICE_GUARANTEED,
+            800,   // tokenRate: bytes/sec
+            9,     // tokenBucketSize
+            800,   // peakBandwidth
+            10000, // latency (microseconds) -> 10ms target
+            BluetoothHidDeviceAppQosSettings.MAX // delayVariation
+        )
+        val outQos = BluetoothHidDeviceAppQosSettings(
+            BluetoothHidDeviceAppQosSettings.SERVICE_GUARANTEED,
+            800,
+            9,
+            800,
+            10000,
+            BluetoothHidDeviceAppQosSettings.MAX
+        )
+
         val registered = hidDevice?.registerApp(
             sdpSettings,
-            null,
-            null,
+            inQos,
+            outQos,
             ContextCompat.getMainExecutor(context),
             hidCallback
         ) ?: false
-        DebugLogManager.i(TAG, "registerApp call returned: $registered")
+        DebugLogManager.i(TAG, "registerApp (with QoS & Joystick subclass) returned: $registered")
     }
 
     @SuppressLint("MissingPermission")
     fun connectToDevice(targetDevice: BluetoothDevice): Boolean {
+        stopDiscovery()
         DebugLogManager.i(TAG, "Initiating HID connection to ${targetDevice.name} (${targetDevice.address})")
         val dev = hidDevice ?: return false
         return dev.connect(targetDevice)
@@ -301,6 +572,16 @@ class HidGamepadManager(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun getBondedDevices(): List<BluetoothDevice> {
         return adapter?.bondedDevices?.toList() ?: emptyList()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun pairAndConnect(targetDevice: BluetoothDevice): Boolean {
+        stopDiscovery()
+        if (targetDevice.bondState == BluetoothDevice.BOND_BONDED) {
+            return connectToDevice(targetDevice)
+        }
+        DebugLogManager.i(TAG, "Device not bonded, initiating pairing with ${targetDevice.name ?: targetDevice.address}...")
+        return targetDevice.createBond()
     }
 
     @SuppressLint("MissingPermission")

@@ -2,6 +2,7 @@ package com.example.btgamepad
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.Intent
@@ -112,12 +113,14 @@ class MainActivity : ComponentActivity() {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(
                 Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_SCAN
             )
         } else {
             arrayOf(
                 Manifest.permission.BLUETOOTH,
-                Manifest.permission.BLUETOOTH_ADMIN
+                Manifest.permission.BLUETOOTH_ADMIN,
+                Manifest.permission.ACCESS_FINE_LOCATION
             )
         }
     }
@@ -149,6 +152,7 @@ fun GamepadScreen(hidManager: HidGamepadManager, context: Context) {
     val status by hidManager.connectionStatus.collectAsState()
     val isConnected by hidManager.isConnected.collectAsState()
     val isRegistered by hidManager.isRegistered.collectAsState()
+    val currentBtName by hidManager.currentBluetoothName.collectAsState()
 
     var showConnectDialog by remember { mutableStateOf(false) }
 
@@ -218,6 +222,25 @@ fun GamepadScreen(hidManager: HidGamepadManager, context: Context) {
 
             // Connection action buttons
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                // Read-only announced Bluetooth name label pill
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFF232332),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF3F3F56)),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "BT: $currentBtName",
+                            fontSize = 11.sp,
+                            color = Color(0xFF81D4FA)
+                        )
+                    }
+                }
+
                 if (isConnected) {
                     Button(
                         onClick = { hidManager.disconnectDevice() },
@@ -359,6 +382,15 @@ fun ConnectDeviceDialog(
     onDismiss: () -> Unit
 ) {
     val bondedDevices = remember { mutableStateListOf<BluetoothDevice>().apply { addAll(hidManager.getBondedDevices()) } }
+    val discoveredDevices by hidManager.discoveredDevices.collectAsState()
+    val isScanning by hidManager.isScanning.collectAsState()
+    var selectedTab by remember { mutableStateOf(0) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            hidManager.stopDiscovery()
+        }
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -372,11 +404,14 @@ fun ConnectDeviceDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Select Bluetooth Host", fontSize = 16.sp, color = Color.White)
-                    Row {
+                    Text("Bluetooth Devices", fontSize = 16.sp, color = Color.White)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = {
                             bondedDevices.clear()
                             bondedDevices.addAll(hidManager.getBondedDevices())
+                            if (selectedTab == 1) {
+                                hidManager.startDiscovery()
+                            }
                         }) {
                             Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.LightGray)
                         }
@@ -386,63 +421,183 @@ fun ConnectDeviceDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
-                if (bondedDevices.isEmpty()) {
-                    Text(
-                        "No paired devices found. Make your host discoverable and pair in Bluetooth Settings.",
-                        fontSize = 13.sp,
-                        color = Color.LightGray,
-                        modifier = Modifier.padding(vertical = 12.dp)
+                // Tabs: Paired Hosts vs Available Nearby
+                TabRow(
+                    selectedTabIndex = selectedTab,
+                    containerColor = Color(0xFF1E1E28),
+                    contentColor = Color.White,
+                    modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                ) {
+                    Tab(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        text = { Text("Paired (" + bondedDevices.size + ")", fontSize = 12.sp) }
                     )
-                } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 240.dp)) {
-                        items(bondedDevices) { dev ->
-                            val isThisConnected = hidManager.connectedDevice?.address == dev.address
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        hidManager.connectToDevice(dev)
-                                        onDismiss()
-                                    }
-                                    .padding(vertical = 10.dp, horizontal = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text(dev.name ?: "Unknown Device", color = Color.White, fontSize = 14.sp)
-                                    Text(dev.address, color = Color.Gray, fontSize = 11.sp)
-                                }
-                                if (isThisConnected) {
-                                    Text("Connected", color = Color(0xFF00E676), fontSize = 12.sp)
-                                } else {
-                                    Text("Connect", color = Color(0xFF64B5F6), fontSize = 12.sp)
+                    Tab(
+                        selected = selectedTab == 1,
+                        onClick = {
+                            selectedTab = 1
+                            if (!isScanning) {
+                                hidManager.startDiscovery()
+                            }
+                        },
+                        text = {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Available (" + discoveredDevices.size + ")", fontSize = 12.sp)
+                                if (isScanning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(10.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color(0xFF2979FF)
+                                    )
                                 }
                             }
-                            HorizontalDivider(color = Color(0xFF333342))
+                        }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (selectedTab == 0) {
+                    // Paired Devices List
+                    if (bondedDevices.isEmpty()) {
+                        Text(
+                            "No paired devices found. Switch to Available or pair via Bluetooth Settings.",
+                            fontSize = 13.sp,
+                            color = Color.LightGray,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                    } else {
+                        LazyColumn(modifier = Modifier.heightIn(max = 200.dp)) {
+                            items(bondedDevices) { dev ->
+                                val isThisConnected = hidManager.connectedDevice?.address == dev.address
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            hidManager.connectToDevice(dev)
+                                            onDismiss()
+                                        }
+                                        .padding(vertical = 10.dp, horizontal = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column {
+                                        Text(dev.name ?: "Unknown Device", color = Color.White, fontSize = 14.sp)
+                                        Text(dev.address, color = Color.Gray, fontSize = 11.sp)
+                                    }
+                                    if (isThisConnected) {
+                                        Text("Connected", color = Color(0xFF00E676), fontSize = 12.sp)
+                                    } else {
+                                        Text("Connect", color = Color(0xFF64B5F6), fontSize = 12.sp)
+                                    }
+                                }
+                                HorizontalDivider(color = Color(0xFF333342))
+                            }
+                        }
+                    }
+                } else {
+                    // Discovered / Available Devices List
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                if (isScanning) "Scanning for nearby hosts..." else "Scan idle",
+                                fontSize = 12.sp,
+                                color = Color.LightGray
+                            )
+                            Button(
+                                onClick = {
+                                    if (isScanning) hidManager.stopDiscovery() else hidManager.startDiscovery()
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isScanning) Color(0xFFC62828) else Color(0xFF2979FF)
+                                ),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(26.dp)
+                            ) {
+                                Text(if (isScanning) "Stop Scan" else "Scan Now", fontSize = 11.sp)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        val unbondedDiscovered = discoveredDevices.filter { it.bondState != BluetoothDevice.BOND_BONDED }
+                        if (unbondedDiscovered.isEmpty()) {
+                            Text(
+                                if (isScanning) "Searching... Put your host PC into discoverable/pairing mode." else "No new devices found. Click Scan Now.",
+                                fontSize = 13.sp,
+                                color = Color.LightGray,
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                        } else {
+                            LazyColumn(modifier = Modifier.heightIn(max = 180.dp)) {
+                                items(unbondedDiscovered) { dev ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                hidManager.pairAndConnect(dev)
+                                                onDismiss()
+                                            }
+                                            .padding(vertical = 8.dp, horizontal = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column {
+                                            Text(dev.name ?: "Unknown Device", color = Color.White, fontSize = 14.sp)
+                                            Text(dev.address, color = Color.Gray, fontSize = 11.sp)
+                                        }
+                                        Text("Pair & Connect", color = Color(0xFFFFB300), fontSize = 12.sp)
+                                    }
+                                    HorizontalDivider(color = Color(0xFF333342))
+                                }
+                            }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                Button(
-                    onClick = {
-                        try {
-                            val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                                putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
                             }
                             context.startActivity(intent)
-                        } catch (e: Exception) {
-                            DebugLogManager.e("MainActivity", "Failed to launch Settings", e)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3949AB))
-                ) {
-                    Text("Open System Bluetooth Settings")
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
+                        contentPadding = PaddingValues(vertical = 6.dp)
+                    ) {
+                        Text("Make Discoverable (2m)", fontSize = 11.sp)
+                    }
+
+                    Button(
+                        onClick = {
+                            try {
+                                val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                }
+                                context.startActivity(intent)
+                            } catch (e: Exception) {
+                                DebugLogManager.e("MainActivity", "Failed to launch Settings", e)
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3949AB)),
+                        contentPadding = PaddingValues(vertical = 6.dp)
+                    ) {
+                        Text("Bluetooth Settings", fontSize = 11.sp)
+                    }
                 }
             }
         }
