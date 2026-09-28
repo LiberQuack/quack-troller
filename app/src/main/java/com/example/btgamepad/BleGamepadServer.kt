@@ -275,9 +275,13 @@ class BleGamepadServer(private val context: Context) {
                         stateTimeoutJob?.cancel()
                         connectedDevice = device
                         startAdvertising()
+                        // Host will complete incoming HID negotiation naturally. If not connected within 1.5s, assist with fallback.
                         scope.launch {
-                            delay(400)
-                            connectToDevice(device)
+                            delay(1500)
+                            if (_controllerState.value != ControllerState.CONNECTED) {
+                                DebugLogManager.i(TAG, "Bonded fallback: connecting to ${device.name ?: device.address}")
+                                connectToDevice(device)
+                            }
                         }
                     }
                 }
@@ -287,15 +291,16 @@ class BleGamepadServer(private val context: Context) {
                     if (device != null) {
                         stateTimeoutJob?.cancel()
                         connectedDevice = device
-                        // Only initiate HID connection if already bonded!
-                        // If it's currently BOND_BONDING (11) or BOND_NONE (10), wait for BOND_BONDED
-                        if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                            scope.launch {
-                                delay(400)
+                        // Do NOT call hid.connect() immediately here!
+                        // When a host (Linux/Windows) connects, it opens the L2CAP HID Control channel itself.
+                        // Calling hid.connect() simultaneously creates an L2CAP collision ('Operation already in progress').
+                        // We give the host 1.5s to finish its incoming L2CAP handshake. Only if it stalls do we assist.
+                        scope.launch {
+                            delay(1500)
+                            if (_controllerState.value != ControllerState.CONNECTED && device.bondState == BluetoothDevice.BOND_BONDED) {
+                                DebugLogManager.i(TAG, "Host incoming HID stalled, initiating assisted connect to: ${device.name ?: device.address}")
                                 connectToDevice(device)
                             }
-                        } else {
-                            DebugLogManager.i(TAG, "ACL Connected while bonding (bondState=${device.bondState}). Waiting for BOND_BONDED before connecting HID.")
                         }
                     }
                 }
