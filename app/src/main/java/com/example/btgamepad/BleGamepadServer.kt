@@ -256,7 +256,7 @@ class BleGamepadServer(private val context: Context) {
                     if (device != null && !device.address.isNullOrEmpty()) {
                         discoveredMap[device.address] = device
                         _discoveredDevices.value = discoveredMap.values.toList()
-                        DebugLogManager.d(TAG, "Discovered device: ${device.name ?: "Unknown"} [${device.address}]")
+                        DebugLogManager.d(TAG, "Discovered device: ${device.name ?: "Unknown"} [${device?.address}]")
                     }
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_STARTED -> {
@@ -307,11 +307,20 @@ class BleGamepadServer(private val context: Context) {
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                     DebugLogManager.i(TAG, "ACL Disconnected: ${device?.name ?: device?.address}")
+                    // On dual-mode (BR/EDR Classic + BLE GATT), Android fires ACL_DISCONNECTED when the BR/EDR
+                    // transport drops or transitions, even if the BLE GATT link is still actively connected!
+                    // Do NOT mark disconnected if GATT or Classic HID is still active.
                     if (device?.address == connectedDevice?.address) {
-                        connectedDevice = null
-                        _isConnected.value = false
-                        _controllerState.value = ControllerState.OFF
-                        _connectionStatus.value = "Disconnected"
+                        if (gattConnectedDevice != null && gattConnectedDevice?.address == device?.address) {
+                            DebugLogManager.i(TAG, "ACL disconnected for ${device?.address}, but BLE GATT link is still active. Ignoring ACL disconnect.")
+                        } else if (classicConnectedDevice != null && classicConnectedDevice?.address == device?.address) {
+                            DebugLogManager.i(TAG, "ACL disconnected for ${device?.address}, but Classic HID is still active. Ignoring ACL disconnect.")
+                        } else {
+                            connectedDevice = null
+                            _isConnected.value = false
+                            _controllerState.value = ControllerState.OFF
+                            _connectionStatus.value = "Disconnected"
+                        }
                     }
                 }
                 BluetoothDevice.ACTION_PAIRING_REQUEST -> {
@@ -371,14 +380,18 @@ class BleGamepadServer(private val context: Context) {
                     DebugLogManager.i(TAG, "BLE GATT CONNECTED: ${device?.name ?: device?.address}")
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    gattConnectedDevice = null
+                    DebugLogManager.i(TAG, "BLE GATT DISCONNECTED: ${device?.name ?: device?.address}")
+                    if (gattConnectedDevice?.address == device?.address) {
+                        gattConnectedDevice = null
+                    }
                     if (classicConnectedDevice == null) {
                         connectedDevice = null
                         _isConnected.value = false
                         _controllerState.value = ControllerState.OFF
                         _connectionStatus.value = "Disconnected"
+                    } else {
+                        DebugLogManager.i(TAG, "BLE GATT disconnected, but Classic HID is still active.")
                     }
-                    DebugLogManager.i(TAG, "BLE GATT DISCONNECTED.")
                 }
             }
         }
@@ -610,17 +623,18 @@ class BleGamepadServer(private val context: Context) {
                     DebugLogManager.i(TAG, "Classic HID Gamepad CONNECTED: $name")
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    DebugLogManager.i(TAG, "Classic HID Gamepad DISCONNECTED: $name")
                     if (classicConnectedDevice?.address == device?.address) {
                         classicConnectedDevice = null
                     }
-                    if (connectedDevice?.address == device?.address) {
+                    if (gattConnectedDevice == null) {
                         connectedDevice = null
-                        gattConnectedDevice = null
                         _isConnected.value = false
                         _controllerState.value = ControllerState.OFF
                         _connectionStatus.value = "Disconnected"
+                    } else {
+                        DebugLogManager.i(TAG, "Classic HID disconnected, but BLE GATT link is still active.")
                     }
-                    DebugLogManager.i(TAG, "Classic HID Gamepad DISCONNECTED: $name")
                 }
             }
         }
@@ -948,7 +962,7 @@ class BleGamepadServer(private val context: Context) {
             val res = removeBondMethod.invoke(device)
             DebugLogManager.i(TAG, "removeBond for ${device.name ?: device.address} returned: $res")
         } catch (e: Exception) {
-            DebugLogManager.w(TAG, "Failed to removeBond for ${device.address}: ${e.message}")
+            DebugLogManager.w(TAG, "Failed to removeBond for ${device?.address}: ${e.message}")
         }
     }
 
@@ -965,20 +979,19 @@ class BleGamepadServer(private val context: Context) {
     }
 
     fun isConnectionActive(): Boolean {
-        val dev = connectedDevice ?: classicConnectedDevice ?: gattConnectedDevice
-        if (dev == null) return false
-
-        // Check Classic HID profile state first
-        val hid = hidDevice
-        if (hid != null) {
-            try {
-                if (hid.getConnectionState(dev) == BluetoothProfile.STATE_CONNECTED) {
-                    return true
-                }
-            } catch (_: Exception) {}
+        if (gattConnectedDevice != null) return true
+        val cDev = classicConnectedDevice
+        if (cDev != null) {
+            val hid = hidDevice
+            if (hid != null) {
+                try {
+                    if (hid.getConnectionState(cDev) == BluetoothProfile.STATE_CONNECTED) {
+                        return true
+                    }
+                } catch (_: Exception) {}
+            }
         }
-
-        // Check ACL link state via reflection
+        val dev = connectedDevice ?: return false
         return try {
             val isConnectedMethod = dev.javaClass.getMethod("isConnected")
             (isConnectedMethod.invoke(dev) as? Boolean) == true
