@@ -577,11 +577,21 @@ class BleGamepadServer(private val context: Context) {
             DebugLogManager.i(TAG, "Classic HID onAppStatusChanged: registered=$registered, device=${pluggedDevice?.name ?: pluggedDevice?.address}")
             _isClassicRegistered.value = registered
             if (registered && pluggedDevice != null) {
-                classicConnectedDevice = pluggedDevice
-                connectedDevice = pluggedDevice
-                _isConnected.value = true
-                _controllerState.value = ControllerState.CONNECTED
-                _connectionStatus.value = "Connected: ${pluggedDevice.name ?: pluggedDevice.address}"
+                // pluggedDevice only indicates the host remembered in SDP, not that it is currently connected!
+                // Verify if pluggedDevice is actually connected before setting CONNECTED
+                val isConn = try {
+                    val m = pluggedDevice.javaClass.getMethod("isConnected")
+                    (m.invoke(pluggedDevice) as? Boolean) == true
+                } catch (_: Exception) { false }
+                if (isConn) {
+                    classicConnectedDevice = pluggedDevice
+                    connectedDevice = pluggedDevice
+                    _isConnected.value = true
+                    _controllerState.value = ControllerState.CONNECTED
+                    _connectionStatus.value = "Connected: ${pluggedDevice.name ?: pluggedDevice.address}"
+                } else {
+                    updateLastConnectedName(pluggedDevice.name ?: pluggedDevice.address)
+                }
             }
         }
 
@@ -593,7 +603,6 @@ class BleGamepadServer(private val context: Context) {
                     stateTimeoutJob?.cancel()
                     classicConnectedDevice = device
                     connectedDevice = device
-                    gattConnectedDevice = device
                     _isConnected.value = true
                     _controllerState.value = ControllerState.CONNECTED
                     _connectionStatus.value = "Connected: $name"
@@ -604,8 +613,9 @@ class BleGamepadServer(private val context: Context) {
                     if (classicConnectedDevice?.address == device?.address) {
                         classicConnectedDevice = null
                     }
-                    if (connectedDevice?.address == device?.address && gattConnectedDevice == null) {
+                    if (connectedDevice?.address == device?.address) {
                         connectedDevice = null
+                        gattConnectedDevice = null
                         _isConnected.value = false
                         _controllerState.value = ControllerState.OFF
                         _connectionStatus.value = "Disconnected"
@@ -955,15 +965,25 @@ class BleGamepadServer(private val context: Context) {
     }
 
     fun isConnectionActive(): Boolean {
-        if (_isConnected.value && connectedDevice != null) return true
-        if (classicConnectedDevice != null) return true
-        if (gattConnectedDevice != null) return true
-        val dev = connectedDevice ?: return false
+        val dev = connectedDevice ?: classicConnectedDevice ?: gattConnectedDevice
+        if (dev == null) return false
+
+        // Check Classic HID profile state first
+        val hid = hidDevice
+        if (hid != null) {
+            try {
+                if (hid.getConnectionState(dev) == BluetoothProfile.STATE_CONNECTED) {
+                    return true
+                }
+            } catch (_: Exception) {}
+        }
+
+        // Check ACL link state via reflection
         return try {
             val isConnectedMethod = dev.javaClass.getMethod("isConnected")
             (isConnectedMethod.invoke(dev) as? Boolean) == true
         } catch (e: Exception) {
-            false
+            _isConnected.value
         }
     }
 
