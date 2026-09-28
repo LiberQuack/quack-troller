@@ -1,21 +1,33 @@
 package com.example.btgamepad
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -27,6 +39,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -64,9 +77,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF1E1E24)) {
+            Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF16161D)) {
                 if (hasPermissions) {
-                    GamepadScreen(hidManager, applicationContext)
+                    GamepadScreen(hidManager, this@MainActivity)
                 } else {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -130,25 +143,33 @@ fun getDeviceIp(context: Context): String {
     }
 }
 
+@SuppressLint("MissingPermission")
 @Composable
 fun GamepadScreen(hidManager: HidGamepadManager, context: Context) {
     val status by hidManager.connectionStatus.collectAsState()
+    val isConnected by hidManager.isConnected.collectAsState()
     val isRegistered by hidManager.isRegistered.collectAsState()
+
+    var showConnectDialog by remember { mutableStateOf(false) }
 
     var buttons by remember { mutableIntStateOf(0) }
     var leftStick by remember { mutableStateOf(Offset.Zero) }
+    var rightStick by remember { mutableStateOf(Offset.Zero) }
+    var ltValue by remember { mutableFloatStateOf(0f) }
+    var rtValue by remember { mutableFloatStateOf(0f) }
+
     val ipAddress = remember { getDeviceIp(context) }
 
-    // Dispatches updated reports whenever sticks or buttons change
-    LaunchedEffect(buttons, leftStick) {
+    // Dispatch HID reports whenever any inputs change
+    LaunchedEffect(buttons, leftStick, rightStick, ltValue, rtValue) {
         hidManager.sendReport(
             buttons = buttons,
             lx = leftStick.x,
             ly = leftStick.y,
-            rx = 0f,
-            ry = 0f,
-            lt = 0f,
-            rt = 0f
+            rx = rightStick.x,
+            ry = rightStick.y,
+            lt = ltValue,
+            rt = rtValue
         )
     }
 
@@ -156,92 +177,360 @@ fun GamepadScreen(hidManager: HidGamepadManager, context: Context) {
         buttons = if (pressed) buttons or mask else buttons and mask.inv()
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        // Top status indicators
+    // Connect Device Selection Dialog
+    if (showConnectDialog) {
+        ConnectDeviceDialog(
+            hidManager = hidManager,
+            context = context,
+            onDismiss = { showConnectDialog = false }
+        )
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp)) {
+        // Top status and Bluetooth connection action bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text(text = "Status: $status", color = Color.LightGray, fontSize = 14.sp)
-                Text(
-                    text = "HTTP API: http://$ipAddress:8080",
-                    color = Color(0xFF64B5F6),
-                    fontSize = 12.sp
+            // Status and IP Info
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Connection indicator dot
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(if (isConnected) Color(0xFF00E676) else if (isRegistered) Color(0xFFFFB300) else Color(0xFFFF5252))
                 )
+                Column {
+                    Text(
+                        text = if (isConnected) "Connected: ${hidManager.connectedDevice?.name ?: "Host"}" else "Status: $status",
+                        color = Color.White,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = "http://$ipAddress:8080",
+                        color = Color(0xFF90CAF9),
+                        fontSize = 11.sp
+                    )
+                }
             }
-            Text(
-                text = if (isRegistered) "SDP: Ready" else "SDP: Registering...",
-                color = if (isRegistered) Color(0xFF4CAF50) else Color(0xFFFF9800),
-                fontSize = 14.sp
-            )
+
+            // Connection action buttons
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (isConnected) {
+                    Button(
+                        onClick = { hidManager.disconnectDevice() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("Disconnect", fontSize = 12.sp, color = Color.White)
+                    }
+                } else {
+                    Button(
+                        onClick = { showConnectDialog = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2979FF)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("Connect BT", fontSize = 12.sp, color = Color.White)
+                    }
+                }
+
+                // Settings icon to open phone's Bluetooth settings
+                IconButton(
+                    onClick = {
+                        try {
+                            val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            }
+                            context.startActivity(intent)
+                        } catch (e: Exception) {
+                            DebugLogManager.e("MainActivity", "Failed to launch Bluetooth Settings", e)
+                        }
+                    },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "Bluetooth Settings",
+                        tint = Color.LightGray,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
         }
 
-        // Shoulder buttons row
+        Spacer(modifier = Modifier.height(6.dp))
+
+        // Shoulder row: Triggers (LT, RT) and Bumpers (LB, RB) + System buttons (SELECT, MODE, START)
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            GamepadButton("LB", modifier = Modifier.size(width = 80.dp, height = 40.dp)) {
-                updateButton(HidGamepadManager.BTN_LB, it)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                GamepadButton("SELECT", modifier = Modifier.size(width = 70.dp, height = 36.dp)) {
-                    updateButton(HidGamepadManager.BTN_SELECT, it)
+            // Left Shoulders: LT Trigger & LB Bumper
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TriggerButton("LT") { pressed, value ->
+                    ltValue = value
+                    updateButton(HidGamepadManager.BTN_LT, pressed)
                 }
-                GamepadButton("START", modifier = Modifier.size(width = 70.dp, height = 36.dp)) {
-                    updateButton(HidGamepadManager.BTN_START, it)
-                }
+                BumperButton("LB") { updateButton(HidGamepadManager.BTN_LB, it) }
             }
-            GamepadButton("RB", modifier = Modifier.size(width = 80.dp, height = 40.dp)) {
-                updateButton(HidGamepadManager.BTN_RB, it)
+
+            // Center System Buttons: Select, Mode/Home, Start
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SystemButton("SELECT") { updateButton(HidGamepadManager.BTN_SELECT, it) }
+                SystemButton("MODE", isHome = true) { updateButton(HidGamepadManager.BTN_MODE, it) }
+                SystemButton("START") { updateButton(HidGamepadManager.BTN_START, it) }
+            }
+
+            // Right Shoulders: RB Bumper & RT Trigger
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                BumperButton("RB") { updateButton(HidGamepadManager.BTN_RB, it) }
+                TriggerButton("RT") { pressed, value ->
+                    rtValue = value
+                    updateButton(HidGamepadManager.BTN_RT, pressed)
+                }
             }
         }
 
         Spacer(modifier = Modifier.weight(1f))
 
-        // Gamepad inputs row
+        // Main Controls Row:
+        // Left: D-Pad (Forward/Left/Right/Down) + Left Stick
+        // Right: Right Stick + Action Face Buttons (Y, X, B, A)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Bottom
         ) {
-            // Left Thumbstick
-            Thumbstick(
-                modifier = Modifier.size(150.dp),
-                onValueChange = { normX, normY ->
-                    leftStick = Offset(normX, normY)
-                }
-            )
-
-            // Right Face Buttons
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            // Left Group: Directional Pad (D-Pad) and Left Analog Thumbstick
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                GamepadButton("Y", modifier = Modifier.size(54.dp)) { updateButton(HidGamepadManager.BTN_Y, it) }
-                Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-                    GamepadButton("X", modifier = Modifier.size(54.dp)) { updateButton(HidGamepadManager.BTN_X, it) }
-                    GamepadButton("B", modifier = Modifier.size(54.dp)) { updateButton(HidGamepadManager.BTN_B, it) }
-                }
-                GamepadButton("A", modifier = Modifier.size(54.dp)) { updateButton(HidGamepadManager.BTN_A, it) }
+                DPad(
+                    onDirectionChange = { normX, normY ->
+                        // Send directional inputs to Left Stick
+                        leftStick = Offset(normX, normY)
+                    }
+                )
+
+                Thumbstick(
+                    label = "LS",
+                    modifier = Modifier.size(136.dp),
+                    onValueChange = { nx, ny -> leftStick = Offset(nx, ny) },
+                    onL3Change = { updateButton(HidGamepadManager.BTN_L3, it) }
+                )
+            }
+
+            // Right Group: Right Analog Thumbstick and Action Face Buttons
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Thumbstick(
+                    label = "RS",
+                    modifier = Modifier.size(136.dp),
+                    onValueChange = { nx, ny -> rightStick = Offset(nx, ny) },
+                    onL3Change = { updateButton(HidGamepadManager.BTN_R3, it) }
+                )
+
+                FaceButtons(
+                    onA = { updateButton(HidGamepadManager.BTN_A, it) },
+                    onB = { updateButton(HidGamepadManager.BTN_B, it) },
+                    onX = { updateButton(HidGamepadManager.BTN_X, it) },
+                    onY = { updateButton(HidGamepadManager.BTN_Y, it) }
+                )
             }
         }
     }
 }
 
+@SuppressLint("MissingPermission")
 @Composable
-fun Thumbstick(modifier: Modifier = Modifier, onValueChange: (Float, Float) -> Unit) {
-    val maxRadius = 150f
+fun ConnectDeviceDialog(
+    hidManager: HidGamepadManager,
+    context: Context,
+    onDismiss: () -> Unit
+) {
+    val bondedDevices = remember { mutableStateListOf<BluetoothDevice>().apply { addAll(hidManager.getBondedDevices()) } }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF242430),
+            modifier = Modifier.fillMaxWidth().padding(16.dp)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Select Bluetooth Host", fontSize = 16.sp, color = Color.White)
+                    Row {
+                        IconButton(onClick = {
+                            bondedDevices.clear()
+                            bondedDevices.addAll(hidManager.getBondedDevices())
+                        }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.LightGray)
+                        }
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.LightGray)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                if (bondedDevices.isEmpty()) {
+                    Text(
+                        "No paired devices found. Make your host discoverable and pair in Bluetooth Settings.",
+                        fontSize = 13.sp,
+                        color = Color.LightGray,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 240.dp)) {
+                        items(bondedDevices) { dev ->
+                            val isThisConnected = hidManager.connectedDevice?.address == dev.address
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        hidManager.connectToDevice(dev)
+                                        onDismiss()
+                                    }
+                                    .padding(vertical = 10.dp, horizontal = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(dev.name ?: "Unknown Device", color = Color.White, fontSize = 14.sp)
+                                    Text(dev.address, color = Color.Gray, fontSize = 11.sp)
+                                }
+                                if (isThisConnected) {
+                                    Text("Connected", color = Color(0xFF00E676), fontSize = 12.sp)
+                                } else {
+                                    Text("Connect", color = Color(0xFF64B5F6), fontSize = 12.sp)
+                                }
+                            }
+                            HorizontalDivider(color = Color(0xFF333342))
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Button(
+                    onClick = {
+                        try {
+                            val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            }
+                            context.startActivity(intent)
+                        } catch (e: Exception) {
+                            DebugLogManager.e("MainActivity", "Failed to launch Settings", e)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3949AB))
+                ) {
+                    Text("Open System Bluetooth Settings")
+                }
+            }
+        }
+    }
+}
+
+// Directional Pad (Forward / Backward / Left / Right)
+@Composable
+fun DPad(onDirectionChange: (Float, Float) -> Unit) {
+    var up by remember { mutableStateOf(false) }
+    var down by remember { mutableStateOf(false) }
+    var left by remember { mutableStateOf(false) }
+    var right by remember { mutableStateOf(false) }
+
+    LaunchedEffect(up, down, left, right) {
+        val dx = (if (right) 1.0f else 0f) + (if (left) -1.0f else 0f)
+        val dy = (if (down) 1.0f else 0f) + (if (up) -1.0f else 0f)
+        onDirectionChange(dx, dy)
+    }
+
+    Box(
+        modifier = Modifier
+            .size(136.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(Color(0xFF20202A)),
+        contentAlignment = Alignment.Center
+    ) {
+        // UP / Forward Button
+        DPadArrow("▲", Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) { up = it }
+        // DOWN / Backward Button
+        DPadArrow("▼", Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) { down = it }
+        // LEFT Button
+        DPadArrow("◀", Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { left = it }
+        // RIGHT Button
+        DPadArrow("▶", Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { right = it }
+
+        // Center visual core
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF282836))
+        )
+    }
+}
+
+@Composable
+fun DPadArrow(symbol: String, modifier: Modifier = Modifier, onStateChange: (Boolean) -> Unit) {
+    var isPressed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .size(42.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isPressed) Color(0xFF4A90E2) else Color(0xFF2D2D3C))
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        isPressed = true
+                        onStateChange(true)
+                        tryAwaitRelease()
+                        isPressed = false
+                        onStateChange(false)
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(symbol, color = if (isPressed) Color.White else Color(0xFFB0B0C0), fontSize = 16.sp)
+    }
+}
+
+// Analog Thumbstick with L3/R3 click support
+@Composable
+fun Thumbstick(
+    label: String,
+    modifier: Modifier = Modifier,
+    onValueChange: (Float, Float) -> Unit,
+    onL3Change: (Boolean) -> Unit = {}
+) {
+    val maxRadius = 140f
     var offset by remember { mutableStateOf(Offset.Zero) }
 
     Box(
         modifier = modifier
             .clip(CircleShape)
-            .background(Color(0xFF2B2B36))
+            .background(Color(0xFF22222E))
+            .border(2.dp, Color(0xFF333344), CircleShape)
             .pointerInput(Unit) {
                 detectDragGestures(
                     onDragEnd = {
@@ -263,7 +552,6 @@ fun Thumbstick(modifier: Modifier = Modifier, onValueChange: (Float, Float) -> U
                             Offset((newOffset.x / distance) * maxRadius, (newOffset.y / distance) * maxRadius)
                         }
 
-                        // Normalized -1.0 to 1.0 with a small deadzone
                         val normX = (offset.x / maxRadius).let { if (kotlin.math.abs(it) < 0.05f) 0f else it }
                         val normY = (offset.y / maxRadius).let { if (kotlin.math.abs(it) < 0.05f) 0f else it }
                         onValueChange(normX, normY)
@@ -272,25 +560,65 @@ fun Thumbstick(modifier: Modifier = Modifier, onValueChange: (Float, Float) -> U
             },
         contentAlignment = Alignment.Center
     ) {
-        // Centered Stick Handle
+        // Stick Handle (clickable for L3 / R3 thumb click)
+        var isClicked by remember { mutableStateOf(false) }
+
         Box(
             modifier = Modifier
                 .offset { IntOffset(offset.x.roundToInt(), offset.y.roundToInt()) }
-                .size(60.dp)
+                .size(56.dp)
                 .clip(CircleShape)
-                .background(Color(0xFF4A90E2))
-        )
+                .background(if (isClicked) Color(0xFF1E88E5) else Color(0xFF3949AB))
+                .border(2.dp, Color(0xFF5C6BC0), CircleShape)
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onPress = {
+                            isClicked = true
+                            onL3Change(true)
+                            tryAwaitRelease()
+                            isClicked = false
+                            onL3Change(false)
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Text(label, color = Color.White, fontSize = 12.sp)
+        }
+    }
+}
+
+// Face Buttons Cluster (A, B, X, Y)
+@Composable
+fun FaceButtons(
+    onA: (Boolean) -> Unit,
+    onB: (Boolean) -> Unit,
+    onX: (Boolean) -> Unit,
+    onY: (Boolean) -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        ActionButton("Y", Color(0xFFFBC02D), onStateChange = onY)
+        Row(horizontalArrangement = Arrangement.spacedBy(26.dp)) {
+            ActionButton("X", Color(0xFF039BE5), onStateChange = onX)
+            ActionButton("B", Color(0xFFE53935), onStateChange = onB)
+        }
+        ActionButton("A", Color(0xFF43A047), onStateChange = onA)
     }
 }
 
 @Composable
-fun GamepadButton(label: String, modifier: Modifier = Modifier, onStateChange: (Boolean) -> Unit) {
+fun ActionButton(label: String, activeColor: Color, onStateChange: (Boolean) -> Unit) {
     var isPressed by remember { mutableStateOf(false) }
 
     Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(if (isPressed) Color(0xFF5E6072) else Color(0xFF383844))
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .background(if (isPressed) activeColor else Color(0xFF2B2B3A))
+            .border(2.dp, if (isPressed) activeColor else Color(0xFF3F3F54), CircleShape)
             .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = {
@@ -304,6 +632,102 @@ fun GamepadButton(label: String, modifier: Modifier = Modifier, onStateChange: (
             },
         contentAlignment = Alignment.Center
     ) {
-        Text(text = label, color = Color.White, fontSize = 16.sp)
+        Text(
+            text = label,
+            color = if (isPressed) Color.White else activeColor,
+            fontSize = 18.sp
+        )
+    }
+}
+
+// Bumper Button (LB, RB)
+@Composable
+fun BumperButton(label: String, onStateChange: (Boolean) -> Unit) {
+    var isPressed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .size(width = 76.dp, height = 36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isPressed) Color(0xFF5E6072) else Color(0xFF2E2E3C))
+            .border(1.dp, Color(0xFF424256), RoundedCornerShape(10.dp))
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        isPressed = true
+                        onStateChange(true)
+                        tryAwaitRelease()
+                        isPressed = false
+                        onStateChange(false)
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text = label, color = Color.White, fontSize = 13.sp)
+    }
+}
+
+// Trigger Button (LT, RT) supporting full analog pull + digital click
+@Composable
+fun TriggerButton(label: String, onTriggerChange: (Boolean, Float) -> Unit) {
+    var isPressed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .size(width = 76.dp, height = 36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isPressed) Color(0xFFEF6C00) else Color(0xFF372E26))
+            .border(1.dp, if (isPressed) Color(0xFFFF9800) else Color(0xFF5D4037), RoundedCornerShape(10.dp))
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        isPressed = true
+                        onTriggerChange(true, 1.0f)
+                        tryAwaitRelease()
+                        isPressed = false
+                        onTriggerChange(false, 0.0f)
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (isPressed) Color.White else Color(0xFFFFB74D),
+            fontSize = 13.sp
+        )
+    }
+}
+
+// System buttons (Select, Start, Mode)
+@Composable
+fun SystemButton(label: String, isHome: Boolean = false, onStateChange: (Boolean) -> Unit) {
+    var isPressed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .size(width = if (isHome) 48.dp else 64.dp, height = 30.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isPressed) Color(0xFF7E57C2) else Color(0xFF2B2836))
+            .border(1.dp, Color(0xFF453F57), RoundedCornerShape(8.dp))
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        isPressed = true
+                        onStateChange(true)
+                        tryAwaitRelease()
+                        isPressed = false
+                        onStateChange(false)
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = Color.LightGray,
+            fontSize = 10.sp
+        )
     }
 }

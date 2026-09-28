@@ -28,6 +28,9 @@ class HidGamepadManager(private val context: Context) {
     private val _connectionStatus = MutableStateFlow("Disconnected")
     val connectionStatus: StateFlow<String> = _connectionStatus.asStateFlow()
 
+    private val _isConnected = MutableStateFlow(false)
+    val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
     private val _isRegistered = MutableStateFlow(false)
     val isRegistered: StateFlow<Boolean> = _isRegistered.asStateFlow()
 
@@ -106,17 +109,23 @@ class HidGamepadManager(private val context: Context) {
             0xc0.toByte()                 // END_COLLECTION
         )
 
-        // Button Bitmasks
-        const val BTN_A = 1 shl 0
-        const val BTN_B = 1 shl 1
-        const val BTN_X = 1 shl 2
-        const val BTN_Y = 1 shl 3
-        const val BTN_LB = 1 shl 4
-        const val BTN_RB = 1 shl 5
-        const val BTN_SELECT = 1 shl 6
-        const val BTN_START = 1 shl 7
-        const val BTN_L3 = 1 shl 8
-        const val BTN_R3 = 1 shl 9
+        // Button Bitmasks (Standard Linux evdev mapping for 16-button gamepad)
+        const val BTN_A = 1 shl 0          // BTN_SOUTH (304)
+        const val BTN_B = 1 shl 1          // BTN_EAST (305)
+        const val BTN_C = 1 shl 2          // BTN_C (306)
+        const val BTN_X = 1 shl 3          // BTN_NORTH (307)
+        const val BTN_Y = 1 shl 4          // BTN_WEST (308)
+        const val BTN_Z = 1 shl 5          // BTN_Z (309)
+        const val BTN_LB = 1 shl 6         // BTN_TL (310)
+        const val BTN_RB = 1 shl 7         // BTN_TR (311)
+        const val BTN_LT = 1 shl 8         // BTN_TL2 (312) - Digital LT
+        const val BTN_RT = 1 shl 9         // BTN_TR2 (313) - Digital RT
+        const val BTN_SELECT = 1 shl 10    // BTN_SELECT (314)
+        const val BTN_START = 1 shl 11     // BTN_START (315)
+        const val BTN_MODE = 1 shl 12      // BTN_MODE (316) / Home
+        const val BTN_L3 = 1 shl 13        // BTN_THUMBL (317)
+        const val BTN_R3 = 1 shl 14        // BTN_THUMBR (318)
+        const val BTN_EXTRA = 1 shl 15     // BTN_16 (319)
     }
 
     private val serviceListener = object : BluetoothProfile.ServiceListener {
@@ -135,6 +144,7 @@ class HidGamepadManager(private val context: Context) {
             if (profile == BluetoothProfile.HID_DEVICE) {
                 hidDevice = null
                 _isRegistered.value = false
+                _isConnected.value = false
                 _connectionStatus.value = "Profile Disconnected"
             }
         }
@@ -147,14 +157,18 @@ class HidGamepadManager(private val context: Context) {
             _connectionStatus.value = if (registered) "Ready for host connection" else "Registration failed"
             if (registered && pluggedDevice != null) {
                 connectedDevice = pluggedDevice
+                _isConnected.value = true
                 _connectionStatus.value = "Connected: ${pluggedDevice.name ?: pluggedDevice.address}"
-            } else if (!registered && isStarted) {
-                // Auto recover if unregistered
-                scope.launch {
-                    delay(1000)
-                    if (isStarted && !_isRegistered.value) {
-                        DebugLogManager.i(TAG, "Attempting auto-recovery registration...")
-                        registerSdpApp()
+            } else if (!registered) {
+                _isConnected.value = false
+                if (isStarted) {
+                    // Auto recover if unregistered
+                    scope.launch {
+                        delay(1000)
+                        if (isStarted && !_isRegistered.value) {
+                            DebugLogManager.i(TAG, "Attempting auto-recovery registration...")
+                            registerSdpApp()
+                        }
                     }
                 }
             }
@@ -167,6 +181,7 @@ class HidGamepadManager(private val context: Context) {
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     connectedDevice = device
+                    _isConnected.value = true
                     _connectionStatus.value = "Connected: ${device?.name ?: device?.address}"
                     DebugLogManager.i(TAG, "Game Controller CONNECTED to host: $devInfo")
                 }
@@ -177,6 +192,7 @@ class HidGamepadManager(private val context: Context) {
                     if (connectedDevice?.address == device?.address) {
                         connectedDevice = null
                     }
+                    _isConnected.value = false
                     _connectionStatus.value = if (_isRegistered.value) "Ready for host connection" else "Disconnected"
                     DebugLogManager.i(TAG, "Game Controller disconnected from host: $devInfo")
                 }
@@ -242,6 +258,7 @@ class HidGamepadManager(private val context: Context) {
         }
         hidDevice = null
         connectedDevice = null
+        _isConnected.value = false
         _isRegistered.value = false
         _connectionStatus.value = "Stopped"
     }
@@ -279,6 +296,11 @@ class HidGamepadManager(private val context: Context) {
         val target = connectedDevice ?: return false
         DebugLogManager.i(TAG, "Disconnecting HID from ${target.name} (${target.address})")
         return dev.disconnect(target)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun getBondedDevices(): List<BluetoothDevice> {
+        return adapter?.bondedDevices?.toList() ?: emptyList()
     }
 
     @SuppressLint("MissingPermission")
@@ -341,9 +363,11 @@ class HidGamepadManager(private val context: Context) {
 
         val report = buildReportBytes(buttons, lx, ly, rx, ry, lt, rt)
         val success = dev.sendReport(device, REPORT_ID, report)
+
         reportsSentCount.incrementAndGet()
         lastSendSuccess = success
         lastSendTimeMs = System.currentTimeMillis()
+
         DebugLogManager.d(
             TAG,
             "sendReport: success=$success, btn=0x${Integer.toHexString(buttons)}, lx=$lx, ly=$ly, rx=$rx, ry=$ry, lt=$lt, rt=$rt"

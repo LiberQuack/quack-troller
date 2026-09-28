@@ -165,6 +165,7 @@ class DebugHttpServer(
     private fun handleStatus(): String {
         return JSONObject().apply {
             put("connectionStatus", hidManager.connectionStatus.value)
+            put("isConnected", hidManager.isConnected.value)
             put("isRegistered", hidManager.isRegistered.value)
 
             val connected = hidManager.connectedDevice
@@ -279,12 +280,17 @@ class DebugHttpServer(
             val mask = when (btnName) {
                 "A" -> HidGamepadManager.BTN_A
                 "B" -> HidGamepadManager.BTN_B
+                "C" -> HidGamepadManager.BTN_C
                 "X" -> HidGamepadManager.BTN_X
                 "Y" -> HidGamepadManager.BTN_Y
+                "Z" -> HidGamepadManager.BTN_Z
                 "LB" -> HidGamepadManager.BTN_LB
                 "RB" -> HidGamepadManager.BTN_RB
+                "LT" -> HidGamepadManager.BTN_LT
+                "RT" -> HidGamepadManager.BTN_RT
                 "SELECT" -> HidGamepadManager.BTN_SELECT
                 "START" -> HidGamepadManager.BTN_START
+                "MODE" -> HidGamepadManager.BTN_MODE
                 "L3" -> HidGamepadManager.BTN_L3
                 "R3" -> HidGamepadManager.BTN_R3
                 else -> 0
