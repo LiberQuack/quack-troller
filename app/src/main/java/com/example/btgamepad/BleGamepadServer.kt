@@ -10,7 +10,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import androidx.core.content.ContextCompat
 import android.os.Build
 import android.os.ParcelUuid
 import kotlinx.coroutines.*
@@ -21,13 +20,14 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
 
 enum class ControllerState {
-    OFF,
-    RECONNECTING, // Slow blink ~1.0 Hz (targeting last device)
-    PAIRING,      // Fast blink ~3.5 Hz (open discovery)
-    CONNECTED     // Solid light
+    OFF,          // Disconnected, sleep mode, advertising stopped
+    RECONNECTING, // Slow pulse ~1.0 Hz (actively targeting/reconnecting to host)
+    PAIRING,      // Fast blink ~3.5 Hz (open discovery, accept all connections)
+    CONNECTED     // Solid light (actively linked and streaming reports)
 }
 
 @SuppressLint("MissingPermission")
@@ -37,17 +37,9 @@ class BleGamepadServer(private val context: Context) {
     val adapter: BluetoothAdapter? = bluetoothManager.adapter
     private var advertiser: BluetoothLeAdvertiser? = null
     private var gattServer: BluetoothGattServer? = null
+
     var connectedDevice: BluetoothDevice? = null
         private set
-    // Dual-Mode Support: Classic Bluetooth HID + BLE HOGP
-    var hidDevice: BluetoothHidDevice? = null
-        private set
-    var classicConnectedDevice: BluetoothDevice? = null
-        private set
-    var gattConnectedDevice: BluetoothDevice? = null
-        private set
-    private val _isClassicRegistered = MutableStateFlow(false)
-    val isClassicRegistered: StateFlow<Boolean> = _isClassicRegistered.asStateFlow()
 
     private var inputReportChar: BluetoothGattCharacteristic? = null
     private var lastReportBytes = ByteArray(8) { 0 }
@@ -60,6 +52,9 @@ class BleGamepadServer(private val context: Context) {
 
     private val _controllerState = MutableStateFlow(ControllerState.OFF)
     val controllerState: StateFlow<ControllerState> = _controllerState.asStateFlow()
+
+    @Volatile
+    private var isPairingActive = false
 
     private var stateTimeoutJob: Job? = null
 
@@ -77,7 +72,7 @@ class BleGamepadServer(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("bt_gamepad_prefs", Context.MODE_PRIVATE)
 
-    // Track original device name so it can be restored
+    // Track original device name so it can be restored on exit
     private var originalAdapterName: String?
         get() = prefs.getString("original_adapter_name", null)
         set(value) = prefs.edit().putString("original_adapter_name", value).apply()
@@ -121,52 +116,8 @@ class BleGamepadServer(private val context: Context) {
     var lastSendTimeMs: Long = 0L
         private set
 
-
     companion object {
         const val TAG = "BleGamepadServer"
-        const val CLASSIC_REPORT_ID = 1
-
-        val GAMEPAD_CLASSIC_DESCRIPTOR = byteArrayOf(
-            0x05.toByte(), 0x01.toByte(), // USAGE_PAGE (Generic Desktop)
-            0x09.toByte(), 0x05.toByte(), // USAGE (Game Pad)
-            0xa1.toByte(), 0x01.toByte(), // COLLECTION (Application)
-            0x85.toByte(), CLASSIC_REPORT_ID.toByte(), // REPORT_ID (1)
-
-            // 16 Digital Buttons
-            0x05.toByte(), 0x09.toByte(),
-            0x19.toByte(), 0x01.toByte(),
-            0x29.toByte(), 0x10.toByte(),
-            0x15.toByte(), 0x00.toByte(),
-            0x25.toByte(), 0x01.toByte(),
-            0x75.toByte(), 0x01.toByte(),
-            0x95.toByte(), 0x10.toByte(),
-            0x81.toByte(), 0x02.toByte(),
-
-            // 4 Analog Axes (LS X/Y, RS X/Y)
-            0x05.toByte(), 0x01.toByte(),
-            0x09.toByte(), 0x30.toByte(),
-            0x09.toByte(), 0x31.toByte(),
-            0x09.toByte(), 0x32.toByte(),
-            0x09.toByte(), 0x35.toByte(),
-            0x15.toByte(), 0x00.toByte(),
-            0x26.toByte(), 0xff.toByte(), 0x00.toByte(),
-            0x75.toByte(), 0x08.toByte(),
-            0x95.toByte(), 0x04.toByte(),
-            0x81.toByte(), 0x02.toByte(),
-
-            // 2 Analog Triggers (LT Brake, RT Accelerator)
-            0x05.toByte(), 0x02.toByte(),
-            0x09.toByte(), 0xc5.toByte(),
-            0x09.toByte(), 0xc4.toByte(),
-            0x15.toByte(), 0x00.toByte(),
-            0x26.toByte(), 0xff.toByte(), 0x00.toByte(),
-            0x75.toByte(), 0x08.toByte(),
-            0x95.toByte(), 0x02.toByte(),
-            0x81.toByte(), 0x02.toByte(),
-
-            0xc0.toByte() // END_COLLECTION
-        )
-
 
         // Standard Bluetooth SIG UUIDs
         val UUID_SERVICE_GAP: UUID      = UUID.fromString("00001800-0000-1000-8000-00805F9B34FB")
@@ -247,7 +198,7 @@ class BleGamepadServer(private val context: Context) {
         const val BTN_EXTRA = 1 shl 15     // BTN_16 (319)
     }
 
-    // BroadcastReceiver for Bluetooth Classic / LE discovery & bonding events
+    // BroadcastReceiver for Bluetooth discovery and pairing events
     private val discoveryReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -256,7 +207,7 @@ class BleGamepadServer(private val context: Context) {
                     if (device != null && !device.address.isNullOrEmpty()) {
                         discoveredMap[device.address] = device
                         _discoveredDevices.value = discoveredMap.values.toList()
-                        DebugLogManager.d(TAG, "Discovered device: ${device.name ?: "Unknown"} [${device?.address}]")
+                        DebugLogManager.d(TAG, "Discovered device: ${device.name ?: "Unknown"} [${device.address}]")
                     }
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_STARTED -> {
@@ -272,55 +223,48 @@ class BleGamepadServer(private val context: Context) {
                     val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
                     DebugLogManager.i(TAG, "Bond state changed for ${device?.name ?: device?.address}: $bondState")
                     if (bondState == BluetoothDevice.BOND_BONDED && device != null) {
-                        stateTimeoutJob?.cancel()
-                        connectedDevice = device
-                        startAdvertising()
-                        // Host will complete incoming HID negotiation naturally. If not connected within 1.5s, assist with fallback.
-                        scope.launch {
-                            delay(1500)
-                            if (_controllerState.value != ControllerState.CONNECTED) {
-                                DebugLogManager.i(TAG, "Bonded fallback: connecting to ${device.name ?: device.address}")
-                                connectToDevice(device)
-                            }
-                        }
+                        updateLastConnectedName(device.name ?: device.address)
                     }
                 }
                 BluetoothDevice.ACTION_ACL_CONNECTED -> {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                     DebugLogManager.i(TAG, "ACL Connected: ${device?.name ?: device?.address}")
                     if (device != null) {
-                        stateTimeoutJob?.cancel()
-                        connectedDevice = device
-                        // Do NOT call hid.connect() immediately here!
-                        // When a host (Linux/Windows) connects, it opens the L2CAP HID Control channel itself.
-                        // Calling hid.connect() simultaneously creates an L2CAP collision ('Operation already in progress').
-                        // We give the host 1.5s to finish its incoming L2CAP handshake. Only if it stalls do we assist.
-                        scope.launch {
-                            delay(1500)
-                            if (_controllerState.value != ControllerState.CONNECTED && device.bondState == BluetoothDevice.BOND_BONDED) {
-                                DebugLogManager.i(TAG, "Host incoming HID stalled, initiating assisted connect to: ${device.name ?: device.address}")
-                                connectToDevice(device)
-                            }
-                        }
+                        updateLastConnectedName(device.name ?: device.address)
                     }
                 }
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
-                    DebugLogManager.i(TAG, "ACL Disconnected: ${device?.name ?: device?.address}")
-                    // On dual-mode (BR/EDR Classic + BLE GATT), Android fires ACL_DISCONNECTED when the BR/EDR
-                    // transport drops or transitions, even if the BLE GATT link is still actively connected!
-                    // Do NOT mark disconnected if GATT or Classic HID is still active.
-                    if (device?.address == connectedDevice?.address) {
-                        if (gattConnectedDevice != null && gattConnectedDevice?.address == device?.address) {
-                            DebugLogManager.i(TAG, "ACL disconnected for ${device?.address}, but BLE GATT link is still active. Ignoring ACL disconnect.")
-                        } else if (classicConnectedDevice != null && classicConnectedDevice?.address == device?.address) {
-                            DebugLogManager.i(TAG, "ACL disconnected for ${device?.address}, but Classic HID is still active. Ignoring ACL disconnect.")
-                        } else {
-                            connectedDevice = null
-                            _isConnected.value = false
-                            _controllerState.value = ControllerState.OFF
-                            _connectionStatus.value = "Disconnected"
-                        }
+                    val devName = device?.name ?: device?.address ?: "Unknown"
+                    DebugLogManager.i(TAG, "ACL Disconnected: $devName")
+
+                    // In pure BLE mode, Android sends ACL_DISCONNECTED when the Classic BR/EDR
+                    // transport drops or transitions, even while the BLE GATT server link remains active!
+                    val gattActive = try {
+                        val gattDevices = bluetoothManager.getConnectedDevices(BluetoothProfile.GATT_SERVER)
+                        gattDevices.isNotEmpty() || (_isConnected.value && connectedDevice?.address == device?.address)
+                    } catch (_: Exception) { false }
+
+                    if (gattActive) {
+                        DebugLogManager.i(TAG, "ACL dropped for $devName, but BLE GATT session is active. Preserving connection.")
+                        return
+                    }
+
+                    _isConnected.value = false
+                    if (isPairingActive) {
+                        connectedDevice = null
+                        _controllerState.value = ControllerState.PAIRING
+                        _connectionStatus.value = "Pairing / Sync"
+                        startAdvertising()
+                    } else if (_controllerState.value == ControllerState.RECONNECTING) {
+                        connectedDevice = null
+                        _connectionStatus.value = "Reconnecting..."
+                        startAdvertising()
+                    } else if (_controllerState.value == ControllerState.CONNECTED) {
+                        connectedDevice = null
+                        _controllerState.value = ControllerState.OFF
+                        _connectionStatus.value = "Disconnected"
+                        stopAdvertising()
                     }
                 }
                 BluetoothDevice.ACTION_PAIRING_REQUEST -> {
@@ -328,9 +272,16 @@ class BleGamepadServer(private val context: Context) {
                     val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, -1)
                     DebugLogManager.i(TAG, "Pairing request from ${device?.name ?: device?.address}, variant=$variant")
                     try {
-                        device?.setPairingConfirmation(true)
+                        val confirmed = device?.setPairingConfirmation(true) ?: false
+                        if (confirmed) {
+                            if (variant == BluetoothDevice.PAIRING_VARIANT_PIN) {
+                                device?.setPin("0000".toByteArray())
+                            }
+                            abortBroadcast()
+                            DebugLogManager.i(TAG, "Auto-confirmed pairing request via privileged API for ${device?.name ?: device?.address}")
+                        }
                     } catch (e: Exception) {
-                        DebugLogManager.w(TAG, "Could not setPairingConfirmation: ${e.message}")
+                        DebugLogManager.i(TAG, "setPairingConfirmation unprivileged (${e.message}); forwarding broadcast to system dialog & AutoPairAccessibilityService")
                     }
                 }
             }
@@ -346,51 +297,66 @@ class BleGamepadServer(private val context: Context) {
                 DebugLogManager.i(TAG, "Adding next queued GATT service: ${nextService.uuid}")
                 gattServer?.addService(nextService)
             } else {
-                DebugLogManager.i(TAG, "All GATT services (DevInfo, Battery, HOGP) registered successfully. Starting advertising...")
-                startAdvertising()
+                DebugLogManager.i(TAG, "All BLE GATT services registered successfully.")
+                // Ready for pairing/connecting
+                isPairingActive = true
                 _controllerState.value = ControllerState.PAIRING
                 _connectionStatus.value = "Discoverable as Xbox Controller"
+                startAdvertising()
             }
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
-            DebugLogManager.i(TAG, "GATT onConnectionStateChange: device=${device?.name ?: device?.address}, status=$status, newState=$newState")
-            
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                DebugLogManager.w(TAG, "Connection failure status=$status for ${device?.address}")
-                if (_isConnected.value && connectedDevice?.address == device?.address) {
-                    device?.let { unpairDevice(it) }
-                }
+            val devInfo = device?.name ?: device?.address ?: "Unknown"
+            DebugLogManager.i(TAG, "GATT onConnectionStateChange: device=$devInfo, status=$status, newState=$newState")
 
-                stateTimeoutJob?.cancel()
-                _controllerState.value = ControllerState.PAIRING
-                _connectionStatus.value = "Pairing / Sync"
-                startAdvertising()
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                DebugLogManager.w(TAG, "GATT connection failure status=$status for $devInfo")
+                if (isPairingActive) {
+                    _connectionStatus.value = "Pairing / Sync"
+                    startAdvertising()
+                }
                 return
             }
 
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    // "Disconnect should really disconnect": Reject incoming connections if user explicitly turned controller OFF
+                    if (_controllerState.value == ControllerState.OFF && !isPairingActive) {
+                        DebugLogManager.i(TAG, "Rejecting connection from $devInfo: Controller is in OFF/Disconnected state")
+                        try {
+                            gattServer?.cancelConnection(device)
+                        } catch (_: Exception) {}
+                        return
+                    }
+
+                    // In PAIRING or RECONNECTING mode: accept connection immediately in all scenarios
                     stateTimeoutJob?.cancel()
                     connectedDevice = device
-                    gattConnectedDevice = device
                     _isConnected.value = true
                     _controllerState.value = ControllerState.CONNECTED
-                    _connectionStatus.value = "Connected: ${device?.name ?: device?.address}"
-                    DebugLogManager.i(TAG, "BLE GATT CONNECTED: ${device?.name ?: device?.address}")
+                    _connectionStatus.value = "Connected: $devInfo"
+                    updateLastConnectedName(devInfo)
+                    DebugLogManager.i(TAG, "BLE GATT CONNECTED: $devInfo")
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    DebugLogManager.i(TAG, "BLE GATT DISCONNECTED: ${device?.name ?: device?.address}")
-                    if (gattConnectedDevice?.address == device?.address) {
-                        gattConnectedDevice = null
-                    }
-                    if (classicConnectedDevice == null) {
+                    DebugLogManager.i(TAG, "BLE GATT DISCONNECTED: $devInfo")
+                    _isConnected.value = false
+                    if (isPairingActive) {
+                        // "If pairing, it will accept connection in all scenarios no matter what"
                         connectedDevice = null
-                        _isConnected.value = false
+                        _controllerState.value = ControllerState.PAIRING
+                        _connectionStatus.value = "Pairing / Sync"
+                        startAdvertising()
+                    } else if (_controllerState.value == ControllerState.RECONNECTING) {
+                        connectedDevice = null
+                        _connectionStatus.value = "Reconnecting..."
+                        startAdvertising()
+                    } else {
+                        connectedDevice = null
                         _controllerState.value = ControllerState.OFF
                         _connectionStatus.value = "Disconnected"
-                    } else {
-                        DebugLogManager.i(TAG, "BLE GATT disconnected, but Classic HID is still active.")
+                        stopAdvertising()
                     }
                 }
             }
@@ -404,20 +370,21 @@ class BleGamepadServer(private val context: Context) {
         ) {
             val uuid = characteristic?.uuid
             DebugLogManager.d(TAG, "onCharacteristicReadRequest: uuid=$uuid, offset=$offset")
-            if (device != null && _controllerState.value != ControllerState.CONNECTED) {
+
+            if (device != null && _controllerState.value != ControllerState.OFF) {
                 stateTimeoutJob?.cancel()
                 connectedDevice = device
-                    gattConnectedDevice = device
                 _isConnected.value = true
                 _controllerState.value = ControllerState.CONNECTED
-                _connectionStatus.value = "Connected: ${device.name ?: device.address}"
-                DebugLogManager.i(TAG, "Host reading characteristic $uuid -> CONNECTED")
+                val name = device.name ?: device.address
+                _connectionStatus.value = "Connected: $name"
+                updateLastConnectedName(name)
             }
 
             val rawBytes = when (uuid) {
                 UUID_CHAR_PNP_ID -> byteArrayOf(0x02, 0x5E, 0x04, 0xFD.toByte(), 0x02, 0x00, 0x01)
                 UUID_CHAR_MFR_NAME -> "Microsoft".toByteArray()
-                UUID_CHAR_BATTERY -> byteArrayOf(0x64)
+                UUID_CHAR_BATTERY -> byteArrayOf(0x64) // 100%
                 UUID_CHAR_HID_INFO -> byteArrayOf(0x11, 0x01, 0x00, 0x02)
                 UUID_CHAR_REPORT_MAP -> GAMEPAD_REPORT_MAP
                 UUID_CHAR_PROTO_MODE -> byteArrayOf(0x01)
@@ -439,7 +406,6 @@ class BleGamepadServer(private val context: Context) {
             }
 
             val slice = rawBytes.copyOfRange(offset, rawBytes.size)
-            DebugLogManager.d(TAG, "Responding read for $uuid: ${slice.size} bytes (offset $offset of ${rawBytes.size})")
             gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
         }
 
@@ -453,7 +419,7 @@ class BleGamepadServer(private val context: Context) {
             DebugLogManager.d(TAG, "onDescriptorReadRequest: uuid=$uuid, offset=$offset")
 
             val rawBytes = when (uuid) {
-                UUID_DESC_REPORT_REF -> byteArrayOf(0x01, 0x01)
+                UUID_DESC_REPORT_REF -> byteArrayOf(0x01, 0x01) // Report ID 1, Input
                 UUID_DESC_CCCD -> descriptor?.value ?: byteArrayOf(0x00, 0x00)
                 else -> descriptor?.value ?: byteArrayOf(0x00, 0x00)
             }
@@ -480,14 +446,18 @@ class BleGamepadServer(private val context: Context) {
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
             }
-            if (device != null && (descriptor?.uuid == UUID_DESC_CCCD || descriptor?.uuid == UUID_DESC_REPORT_REF)) {
+
+            if (device != null && _controllerState.value != ControllerState.OFF &&
+                (descriptor?.uuid == UUID_DESC_CCCD || descriptor?.uuid == UUID_DESC_REPORT_REF)) {
                 stateTimeoutJob?.cancel()
+                isPairingActive = false
                 connectedDevice = device
-                    gattConnectedDevice = device
                 _isConnected.value = true
                 _controllerState.value = ControllerState.CONNECTED
-                _connectionStatus.value = "Connected: ${device.name ?: device.address}"
-                DebugLogManager.i(TAG, "GATT descriptor armed by ${device.name ?: device.address} -> CONNECTED")
+                val name = device.name ?: device.address
+                _connectionStatus.value = "Connected: $name"
+                updateLastConnectedName(name)
+                DebugLogManager.i(TAG, "GATT descriptor armed by $name -> handshake complete, CONNECTED")
             }
         }
 
@@ -507,9 +477,6 @@ class BleGamepadServer(private val context: Context) {
         }
     }
 
-    /**
-     * Derives a friendly, human-readable model name (e.g. "Fold 5", "Pixel 8", "S24 Ultra")
-     */
     fun getFriendlyDeviceName(): String {
         val model = Build.MODEL ?: "Android"
         val candidates = mutableListOf<String>()
@@ -520,10 +487,16 @@ class BleGamepadServer(private val context: Context) {
             }
         } catch (_: Exception) {}
 
-        originalAdapterName?.let { if (it.isNotBlank() && !it.startsWith("Joystick -") && !it.contains("Xbox", ignoreCase = true)) candidates.add(it) }
+        originalAdapterName?.let {
+            if (it.isNotBlank() && !it.startsWith("Joystick -") && !it.contains("Xbox", ignoreCase = true)) {
+                candidates.add(it)
+            }
+        }
         try {
             android.provider.Settings.Global.getString(context.contentResolver, "device_name")?.let {
-                if (it.isNotBlank() && !it.startsWith("Joystick -") && !it.contains("Xbox", ignoreCase = true)) candidates.add(it)
+                if (it.isNotBlank() && !it.startsWith("Joystick -") && !it.contains("Xbox", ignoreCase = true)) {
+                    candidates.add(it)
+                }
             }
         } catch (_: Exception) {}
 
@@ -566,112 +539,10 @@ class BleGamepadServer(private val context: Context) {
         }
     }
 
-
-    private val hidServiceListener = object : BluetoothProfile.ServiceListener {
-        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
-            if (profile == BluetoothProfile.HID_DEVICE) {
-                DebugLogManager.i(TAG, "Classic Bluetooth HID_DEVICE proxy connected")
-                hidDevice = proxy as BluetoothHidDevice
-                registerClassicSdpApp()
-            }
-        }
-
-        override fun onServiceDisconnected(profile: Int) {
-            if (profile == BluetoothProfile.HID_DEVICE) {
-                DebugLogManager.w(TAG, "Classic Bluetooth HID_DEVICE proxy disconnected")
-                hidDevice = null
-                _isClassicRegistered.value = false
-            }
-        }
-    }
-
-    private val hidCallback = object : BluetoothHidDevice.Callback() {
-        override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
-            DebugLogManager.i(TAG, "Classic HID onAppStatusChanged: registered=$registered, device=${pluggedDevice?.name ?: pluggedDevice?.address}")
-            _isClassicRegistered.value = registered
-            if (registered && pluggedDevice != null) {
-                // pluggedDevice only indicates the host remembered in SDP, not that it is currently connected!
-                // Verify if pluggedDevice is actually connected before setting CONNECTED
-                val isConn = try {
-                    val m = pluggedDevice.javaClass.getMethod("isConnected")
-                    (m.invoke(pluggedDevice) as? Boolean) == true
-                } catch (_: Exception) { false }
-                if (isConn) {
-                    classicConnectedDevice = pluggedDevice
-                    connectedDevice = pluggedDevice
-                    _isConnected.value = true
-                    _controllerState.value = ControllerState.CONNECTED
-                    _connectionStatus.value = "Connected: ${pluggedDevice.name ?: pluggedDevice.address}"
-                } else {
-                    updateLastConnectedName(pluggedDevice.name ?: pluggedDevice.address)
-                }
-            }
-        }
-
-        override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
-            val name = device?.name ?: device?.address ?: "Unknown"
-            DebugLogManager.i(TAG, "Classic HID onConnectionStateChanged: state=$state, device=$name")
-            when (state) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    stateTimeoutJob?.cancel()
-                    classicConnectedDevice = device
-                    connectedDevice = device
-                    _isConnected.value = true
-                    _controllerState.value = ControllerState.CONNECTED
-                    _connectionStatus.value = "Connected: $name"
-                    updateLastConnectedName(name)
-                    DebugLogManager.i(TAG, "Classic HID Gamepad CONNECTED: $name")
-                }
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    DebugLogManager.i(TAG, "Classic HID Gamepad DISCONNECTED: $name")
-                    if (classicConnectedDevice?.address == device?.address) {
-                        classicConnectedDevice = null
-                    }
-                    if (gattConnectedDevice == null) {
-                        connectedDevice = null
-                        _isConnected.value = false
-                        _controllerState.value = ControllerState.OFF
-                        _connectionStatus.value = "Disconnected"
-                    } else {
-                        DebugLogManager.i(TAG, "Classic HID disconnected, but BLE GATT link is still active.")
-                    }
-                }
-            }
-        }
-
-        override fun onGetReport(device: BluetoothDevice?, type: Byte, id: Byte, bufferSize: Int) {
-            if (id.toInt() == CLASSIC_REPORT_ID) {
-                hidDevice?.replyReport(device, type, id, lastReportBytes)
-            }
-        }
-
-        override fun onSetReport(device: BluetoothDevice?, type: Byte, id: Byte, data: ByteArray?) {}
-        override fun onSetProtocol(device: BluetoothDevice?, protocol: Byte) {}
-        override fun onInterruptData(device: BluetoothDevice?, reportId: Byte, data: ByteArray?) {}
-    }
-
-    fun registerClassicSdpApp() {
-        val hid = hidDevice ?: return
-        try {
-            val friendlyName = getFriendlyDeviceName()
-            val sdp = BluetoothHidDeviceAppSdpSettings(
-                "Gamepad - $friendlyName",
-                "Android Bluetooth Game Controller",
-                "DeepMind",
-                BluetoothHidDevice.SUBCLASS2_GAMEPAD,
-                GAMEPAD_CLASSIC_DESCRIPTOR
-            )
-            val ok = hid.registerApp(sdp, null, null, ContextCompat.getMainExecutor(context), hidCallback)
-            DebugLogManager.i(TAG, "Classic HID registerApp initiated: $ok")
-        } catch (e: Exception) {
-            DebugLogManager.e(TAG, "Error registering Classic HID SDP app", e)
-        }
-    }
-
     fun start() {
         if (isStarted) return
         isStarted = true
-        DebugLogManager.i(TAG, "Starting BleGamepadServer (HOGP)...")
+        DebugLogManager.i(TAG, "Starting BleGamepadServer (Pure BLE HOGP)...")
 
         val ad = adapter
         if (ad == null || !ad.isEnabled) {
@@ -679,7 +550,6 @@ class BleGamepadServer(private val context: Context) {
             return
         }
 
-        // Register discovery BroadcastReceiver
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED)
@@ -691,11 +561,10 @@ class BleGamepadServer(private val context: Context) {
         }
         context.registerReceiver(discoveryReceiver, filter)
 
-        // Store original device name and set announced name to "Xbox Wireless Controller" (or friendly Joystick)
         try {
             val liveName = ad.name ?: ""
-            if (originalAdapterName == null || originalAdapterName?.contains("Xbox Wireless Controller") == true || originalAdapterName?.startsWith("Joystick -") == true) {
-                if (!liveName.contains("Xbox Wireless Controller") && !liveName.startsWith("Joystick -")) {
+            if (originalAdapterName == null || originalAdapterName?.contains("Xbox Wireless Controller") == true || originalAdapterName?.startsWith("Gamepad -") == true) {
+                if (!liveName.contains("Xbox Wireless Controller") && !liveName.startsWith("Gamepad -")) {
                     originalAdapterName = liveName
                     DebugLogManager.i(TAG, "Saved original adapter name in prefs: '$originalAdapterName'")
                 } else {
@@ -716,21 +585,16 @@ class BleGamepadServer(private val context: Context) {
 
         advertiser = ad.bluetoothLeAdvertiser
         setupGattServer()
-
-        try {
-            val ok = ad.getProfileProxy(context, hidServiceListener, BluetoothProfile.HID_DEVICE)
-            DebugLogManager.i(TAG, "Classic Bluetooth getProfileProxy(HID_DEVICE) called: $ok")
-        } catch (e: Exception) {
-            DebugLogManager.w(TAG, "Could not acquire HID_DEVICE proxy: ${e.message}")
-        }
     }
 
     fun stop() {
         isStarted = false
         DebugLogManager.i(TAG, "Stopping BleGamepadServer...")
         stateTimeoutJob?.cancel()
+        isPairingActive = false
         _controllerState.value = ControllerState.OFF
         stopDiscovery()
+        stopAdvertising()
 
         try {
             context.unregisterReceiver(discoveryReceiver)
@@ -738,31 +602,23 @@ class BleGamepadServer(private val context: Context) {
 
         restoreOriginalDeviceName()
 
-        try {
-            advertiser?.stopAdvertising(advertiseCallback)
-        } catch (_: Exception) {}
-        _isAdvertising.value = false
+        val dev = connectedDevice
+        if (dev != null) {
+            try {
+                gattServer?.cancelConnection(dev)
+            } catch (_: Exception) {}
+        }
 
         try {
             gattServer?.close()
         } catch (_: Exception) {}
         gattServer = null
-
-        hidDevice?.let { dev ->
-            try {
-                dev.unregisterApp()
-            } catch (_: Exception) {}
-            adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, dev)
-        }
-        hidDevice = null
-        classicConnectedDevice = null
-        gattConnectedDevice = null
         connectedDevice = null
         _isConnected.value = false
         _connectionStatus.value = "Stopped"
     }
 
-    private val pendingServicesQueue = java.util.concurrent.ConcurrentLinkedQueue<BluetoothGattService>()
+    private val pendingServicesQueue = ConcurrentLinkedQueue<BluetoothGattService>()
 
     private fun setupGattServer() {
         gattServer?.close()
@@ -852,7 +708,7 @@ class BleGamepadServer(private val context: Context) {
                 UUID_DESC_REPORT_REF,
                 BluetoothGattDescriptor.PERMISSION_READ
             ).apply {
-                value = byteArrayOf(0x01, 0x01)
+                value = byteArrayOf(0x01, 0x01) // Report ID 1, Input
             }
             addDescriptor(reportRefDesc)
 
@@ -874,7 +730,6 @@ class BleGamepadServer(private val context: Context) {
         hidService.addCharacteristic(reportChar)
         pendingServicesQueue.add(hidService)
 
-        // Kick off sequential addition with first service
         val firstService = pendingServicesQueue.poll()
         if (firstService != null) {
             DebugLogManager.i(TAG, "Adding initial GATT service: ${firstService.uuid}")
@@ -885,7 +740,13 @@ class BleGamepadServer(private val context: Context) {
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             _isAdvertising.value = true
-            _connectionStatus.value = "Discoverable as Xbox Controller"
+            _connectionStatus.value = if (isPairingActive) {
+                "Discoverable as Xbox Controller"
+            } else if (_controllerState.value == ControllerState.RECONNECTING) {
+                "Reconnecting..."
+            } else {
+                "Advertising BLE HOGP"
+            }
             DebugLogManager.i(TAG, "BLE Advertising started successfully (HOGP Appearance: Gamepad)")
         }
 
@@ -911,21 +772,21 @@ class BleGamepadServer(private val context: Context) {
             .setTimeout(0)
             .build()
 
-        // Primary packet: Broadcast HID Service UUID and Gamepad Appearance 0x03C4
-        // Appearance 0x03C4 = 964 (Category: HID, Subcategory: Gamepad)
-        // Advertising packet: Service UUID 0x1812 (HOGP) + Gamepad Appearance (0x03C4) + Device Name
-        // Appearance Service Data 0x1800 -> [0xC4, 0x03] gives BlueZ/Windows immediate Gamepad hint
         val data = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
+            .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(UUID_SERVICE_HOGP))
             .addServiceData(ParcelUuid(UUID_SERVICE_GAP), byteArrayOf(0xC4.toByte(), 0x03.toByte()))
+            .build()
+
+        val scanResponse = AdvertiseData.Builder()
+            .setIncludeDeviceName(true)
             .build()
 
         try {
             adv.stopAdvertising(advertiseCallback)
         } catch (_: Exception) {}
 
-        adv.startAdvertising(settings, data, null, advertiseCallback)
+        adv.startAdvertising(settings, data, scanResponse, advertiseCallback)
     }
 
     fun stopAdvertising() {
@@ -955,14 +816,13 @@ class BleGamepadServer(private val context: Context) {
         _isScanning.value = false
     }
 
-
     fun unpairDevice(device: BluetoothDevice) {
         try {
             val removeBondMethod = device.javaClass.getMethod("removeBond")
             val res = removeBondMethod.invoke(device)
             DebugLogManager.i(TAG, "removeBond for ${device.name ?: device.address} returned: $res")
         } catch (e: Exception) {
-            DebugLogManager.w(TAG, "Failed to removeBond for ${device?.address}: ${e.message}")
+            DebugLogManager.w(TAG, "Failed to removeBond for ${device.address}: ${e.message}")
         }
     }
 
@@ -979,28 +839,16 @@ class BleGamepadServer(private val context: Context) {
     }
 
     fun isConnectionActive(): Boolean {
-        if (gattConnectedDevice != null) return true
-        val cDev = classicConnectedDevice
-        if (cDev != null) {
-            val hid = hidDevice
-            if (hid != null) {
-                try {
-                    if (hid.getConnectionState(cDev) == BluetoothProfile.STATE_CONNECTED) {
-                        return true
-                    }
-                } catch (_: Exception) {}
-            }
-        }
         val dev = connectedDevice ?: return false
+        if (!_isConnected.value) return false
         return try {
             val isConnectedMethod = dev.javaClass.getMethod("isConnected")
             (isConnectedMethod.invoke(dev) as? Boolean) == true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             _isConnected.value
         }
     }
 
-    // Short press on Guide/Xbox button: Reconnect mode (slow pulse ~1.0 Hz)
     fun onGuideShortPress() {
         if (isConnectionActive()) {
             DebugLogManager.i(TAG, "Guide press: Previous connection is still active. Keeping connected.")
@@ -1011,6 +859,7 @@ class BleGamepadServer(private val context: Context) {
             return
         }
         stateTimeoutJob?.cancel()
+        isPairingActive = false
         DebugLogManager.i(TAG, "Guide short press: Reconnecting to previous host...")
 
         val bonded = getBondedDevices()
@@ -1041,46 +890,36 @@ class BleGamepadServer(private val context: Context) {
             }
         }
 
-        // 15 seconds reconnect timeout -> Sleep/OFF mode
         stateTimeoutJob = scope.launch {
-            delay(15_000L)
+            delay(30_000L)
             if (_controllerState.value == ControllerState.RECONNECTING) {
-                DebugLogManager.i(TAG, "Reconnecting timeout (15s). Powering down advertisement.")
+                DebugLogManager.i(TAG, "Reconnecting timeout (30s). Powering down advertisement.")
                 stopAdvertising()
                 _controllerState.value = ControllerState.OFF
-                _connectionStatus.value = "Idle (Sleeping)"
+                _connectionStatus.value = "Disconnected"
             }
         }
     }
 
-    // Long press on Guide/Xbox button: Force Xbox Sync / New Pairing mode (fast flash ~3.5 Hz)
     fun onGuideLongPress() {
-        if (isConnectionActive()) {
-            DebugLogManager.i(TAG, "Guide long press: Connection is active. Preserving link.")
-            _isConnected.value = true
-            _controllerState.value = ControllerState.CONNECTED
-            val name = connectedDevice?.name ?: lastConnectedName.value.ifEmpty { "Host" }
-            _connectionStatus.value = "Connected: $name"
-            return
-        }
         stateTimeoutJob?.cancel()
-        DebugLogManager.i(TAG, "Guide long press (Xbox Sync): Opening pairing & discovery (lazy bonds preserved)...")
-        // Lazy bond retention: Do NOT wipe stored bonds so bonded hosts can reconnect seamlessly!
+        DebugLogManager.i(TAG, "Guide long press (Xbox Sync): Opening pairing mode (accept all connections)...")
 
+        isPairingActive = true
         _controllerState.value = ControllerState.PAIRING
-        _connectionStatus.value = "Pairing Mode (Open Discovery)"
+        _connectionStatus.value = "Pairing / Sync"
         startAdvertising()
         startDiscovery()
 
-        // 2 minutes pairing timeout -> Sleep/OFF mode
         stateTimeoutJob = scope.launch {
             delay(300_000L)
-            if (_controllerState.value == ControllerState.PAIRING) {
+            if (isPairingActive) {
                 DebugLogManager.i(TAG, "Pairing timeout (5m). Powering down advertisement.")
+                isPairingActive = false
                 stopAdvertising()
                 stopDiscovery()
                 _controllerState.value = ControllerState.OFF
-                _connectionStatus.value = "Idle (Sleeping)"
+                _connectionStatus.value = "Disconnected"
             }
         }
     }
@@ -1106,62 +945,84 @@ class BleGamepadServer(private val context: Context) {
     }
 
     fun disconnectDevice() {
+        DebugLogManager.i(TAG, "disconnectDevice() called - explicitly disconnecting")
         stateTimeoutJob?.cancel()
+        isPairingActive = false
+
+        _controllerState.value = ControllerState.OFF
+        _isConnected.value = false
+        _connectionStatus.value = "Disconnected"
+
+        stopAdvertising()
+        stopDiscovery()
+
         val dev = connectedDevice
-        if (dev != null) {
-            classicConnectedDevice?.let { hidDevice?.disconnect(it) }
-            gattConnectedDevice?.let { gattServer?.cancelConnection(it) }
-            if (gattServer != null) {
-                try {
-                    gattServer?.cancelConnection(dev)
-                } catch (_: Exception) {}
+        connectedDevice = null
+        if (dev != null && gattServer != null) {
+            try {
+                gattServer?.cancelConnection(dev)
+            } catch (e: Exception) {
+                DebugLogManager.w(TAG, "cancelConnection exception: ${e.message}")
+            }
+            try {
+                val disconnectMethod = dev.javaClass.getMethod("disconnect")
+                val res = disconnectMethod.invoke(dev)
+                DebugLogManager.i(TAG, "dev.disconnect() reflection returned: $res")
+            } catch (e: Exception) {
+                DebugLogManager.d(TAG, "dev.disconnect() reflection unavailable: ${e.message}")
             }
         }
-        classicConnectedDevice = null
-        gattConnectedDevice = null
-        connectedDevice = null
-        _isConnected.value = false
-        _controllerState.value = ControllerState.OFF
-        _connectionStatus.value = "Disconnected"
+
+        try {
+            val connectedGattServerDevices = bluetoothManager.getConnectedDevices(BluetoothProfile.GATT_SERVER)
+            for (d in connectedGattServerDevices) {
+                gattServer?.cancelConnection(d)
+                try {
+                    val disc = d.javaClass.getMethod("disconnect")
+                    disc.invoke(d)
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+
+        try {
+            val connectedGattDevices = bluetoothManager.getConnectedDevices(BluetoothProfile.GATT)
+            for (d in connectedGattDevices) {
+                gattServer?.cancelConnection(d)
+                try {
+                    val disc = d.javaClass.getMethod("disconnect")
+                    disc.invoke(d)
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
     }
 
     fun connectToDevice(targetDevice: BluetoothDevice): Boolean {
         stopDiscovery()
         connectedDevice = targetDevice
-        var initiated = false
+        _controllerState.value = ControllerState.RECONNECTING
+        _connectionStatus.value = "Connecting: ${targetDevice.name ?: targetDevice.address}"
+        startAdvertising()
 
-        // 1. Connect Classic Bluetooth HID
-        val hid = hidDevice
-        if (hid != null) {
-            try {
-                DebugLogManager.i(TAG, "Initiating Classic HID connection to: ${targetDevice.name ?: targetDevice.address}")
-                val ok = hid.connect(targetDevice)
-                DebugLogManager.i(TAG, "hid.connect returned: $ok")
-                if (ok) initiated = true
-            } catch (e: Exception) {
-                DebugLogManager.e(TAG, "hid.connect failed", e)
-            }
+        val gatt = gattServer ?: return false
+        return try {
+            DebugLogManager.i(TAG, "Initiating BLE GATT connection to: ${targetDevice.name ?: targetDevice.address}")
+            gatt.connect(targetDevice, false)
+        } catch (e: Exception) {
+            DebugLogManager.e(TAG, "gattServer.connect failed", e)
+            false
         }
-
-        // 2. Connect BLE GATT
-        val gatt = gattServer
-        if (gatt != null) {
-            try {
-                DebugLogManager.i(TAG, "Initiating BLE GATT connection to: ${targetDevice.name ?: targetDevice.address}")
-                val ok = gatt.connect(targetDevice, false)
-                DebugLogManager.i(TAG, "gattServer.connect returned: $ok")
-                if (ok) initiated = true
-            } catch (e: Exception) {
-                DebugLogManager.e(TAG, "gattServer.connect failed", e)
-            }
-        }
-
-        return initiated
     }
 
     fun pairAndConnect(targetDevice: BluetoothDevice): Boolean {
         stopDiscovery()
-        return targetDevice.createBond()
+        isPairingActive = true
+        _controllerState.value = ControllerState.PAIRING
+        startAdvertising()
+        return if (targetDevice.bondState == BluetoothDevice.BOND_BONDED) {
+            connectToDevice(targetDevice)
+        } else {
+            targetDevice.createBond()
+        }
     }
 
     private fun toAxis(v: Float): Byte = ((v.coerceIn(-1f, 1f) * 127f) + 128f).toInt().toByte()
@@ -1191,38 +1052,52 @@ class BleGamepadServer(private val context: Context) {
         val report = buildReportBytes(buttons, lx, ly, rx, ry, lt, rt)
         lastReportBytes = report
 
-        var sentClassic = false
-        var sentBle = false
-
-        // 1. Send via Classic Bluetooth HID if connected
-        val hid = hidDevice
-        val cDev = classicConnectedDevice ?: (if (connectedDevice != null && gattConnectedDevice == null) connectedDevice else null)
-        if (hid != null && cDev != null) {
-            try {
-                sentClassic = hid.sendReport(cDev, CLASSIC_REPORT_ID, report)
-            } catch (e: Exception) {
-                DebugLogManager.w(TAG, "Classic HID sendReport exception: ${e.message}")
-            }
+        val server = gattServer
+        val char = inputReportChar
+        if (server == null || char == null) {
+            lastSendSuccess = false
+            return false
         }
 
-        // 2. Send via BLE HOGP if connected
-        val server = gattServer
-        val bDev = gattConnectedDevice ?: (if (connectedDevice != null && classicConnectedDevice == null) connectedDevice else null)
-        val char = inputReportChar
-        if (server != null && bDev != null && char != null) {
-            try {
-                char.value = report
-                sentBle = server.notifyCharacteristicChanged(bDev, char, false)
+        // Send to connectedDevice if non-null, AND to all active connected GATT clients
+        val targetDevices = mutableListOf<BluetoothDevice>()
+        connectedDevice?.let { targetDevices.add(it) }
+        try {
+            val gattDevices = bluetoothManager.getConnectedDevices(BluetoothProfile.GATT_SERVER)
+            for (d in gattDevices) {
+                if (targetDevices.none { it.address == d.address }) {
+                    targetDevices.add(d)
+                }
+            }
+        } catch (_: Exception) {}
+
+        if (targetDevices.isEmpty()) {
+            lastSendSuccess = false
+            return false
+        }
+
+        var anySuccess = false
+        for (dev in targetDevices) {
+            val sentBle = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    server.notifyCharacteristicChanged(dev, char, false, report) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    char.value = report
+                    @Suppress("DEPRECATION")
+                    server.notifyCharacteristicChanged(dev, char, false)
+                }
             } catch (e: Exception) {
                 DebugLogManager.w(TAG, "BLE notifyCharacteristicChanged exception: ${e.message}")
+                false
             }
+            if (sentBle) anySuccess = true
         }
 
-        val success = sentClassic || sentBle
         reportsSentCount.incrementAndGet()
-        lastSendSuccess = success
+        lastSendSuccess = anySuccess
         lastSendTimeMs = System.currentTimeMillis()
 
-        return success
+        return anySuccess
     }
 }

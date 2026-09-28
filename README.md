@@ -1,24 +1,34 @@
 # Quack-Troller 🎮
 
-A low-latency, full-featured virtual **Dual-Mode Bluetooth Gamepad** (Classic HID + BLE HOGP) for Android built with Jetpack Compose. It turns your Android device (e.g. Samsung Galaxy Z Fold 5) into a native hardware controller recognized directly by Linux, Windows, macOS, Android, and gaming consoles without requiring any companion software or drivers on the host.
+A low-latency, streamlined virtual **Bluetooth Low Energy Gamepad (BLE HOGP)** for Android built with Jetpack Compose. It turns your Android device (e.g. Samsung Galaxy Z Fold 5) into a native hardware controller recognized directly by Linux, Windows, macOS, Android, and gaming consoles without requiring any companion software or drivers on the host.
 
 ---
 
 ## ✨ Key Highlights & Architecture
 
-### Dual-Mode Controller: Classic HID (0x1124) + BLE HOGP (0x1812)
-Genuine wireless controllers (like the Xbox Wireless Controller Model 1708/1914) expose both **Classic Bluetooth HID** and **Bluetooth Low Energy (BLE) HOGP**:
-- **Classic Bluetooth HID (`BluetoothHidDevice`, Profile `0x1124`)**: Exposes the standard 8-byte Gamepad SDP descriptor over L2CAP (Control PSM `0x11`, Interrupt PSM `0x13`).
-- **BLE HOGP (`BluetoothGattServer`, Service `0x1812`)**: Exposes HID Information, Report Map, Protocol Mode, and Input Report characteristics (`0x2A4D`) with Client Characteristic Configuration Descriptors (CCCD `0x2902`).
-- **Multi-Transport Input Streaming**: All buttons, analog sticks, and triggers are dispatched simultaneously to whichever transport the host connects over.
+### Pure BLE HOGP (HID over GATT Profile, Service 0x1812)
+By focusing exclusively on **BLE HOGP**, Quack-Troller eliminates dual-mode L2CAP collisions, false disconnects, and transport race conditions:
+- **BLE HOGP (`BluetoothGattServer`, Service `0x1812`)**: Exposes HID Information (`0x2A4A`), Report Map (`0x2A4B`), Protocol Mode (`0x2A4E`), and Input Report characteristics (`0x2A4D`) with Client Characteristic Configuration Descriptors (CCCD `0x2902`) and Report Reference Descriptors (`0x2908`).
+- **Device Information Service (`0x180A`)**: Spoofs authentic Xbox Wireless Controller PnP ID (VID `0x045E`, PID `0x02FD`, v`0x0100`) and Manufacturer `"Microsoft"` for instant native driver binding.
+- **Battery Service (`0x180F`)**: Exposes 100% battery level.
+- **Zero-Latency Notification Streaming**: Dispatches 8-byte HID reports directly to the connected host over BLE notifications.
+
+### Streamlined Connecting & Pairing Handshake
+- **Disconnect REALLY Disconnects**:
+  - When you tap **Disconnect** (or send `POST /disconnect`), advertising and discovery are immediately shut down, GATT connections are severed cleanly, and incoming connection attempts while in `OFF` mode are proactively rejected.
+  - The controller will not enter zombie reconnect loops.
+- **Pairing Mode Accepts All Connections**:
+  - When in `PAIRING` mode (Guide long-press / sync), the controller accepts incoming connections in **all scenarios no matter what**.
+  - Auto-confirms incoming Bluetooth pairing requests (`ACTION_PAIRING_REQUEST`) and suppresses confirmation prompts.
+  - Handles characteristic and descriptor reads/writes gracefully without dropping bonds.
 
 ### Authentic Xbox Guide Button Interaction
 - **Centered Triad UI**: The header features `[Status Indicator Label]` — `[Quack Guide Button]` — `[Announced BT Name Label]` grouped tightly in the center, with the `Advanced` button positioned in the corner.
 - **8-Bit Retro Duck Icon**:
   - **OFF / Disconnected**: Dimmed icon with no border (transparent). Low power mode.
-  - **Reconnecting (Single Tap)**: Pulsing **Blue Ring (~1.0 Hz)**. Actively initiates L2CAP HID connections to bonded hosts without prompts.
-  - **Pairing / Sync (Long Press)**: Fast-flashing **Yellow Ring (~3.5 Hz)**. Clears old bonds and opens discovery for new hosts.
-  - **Connected**: Glowing **Green Ring**. Automatically confirms connection on both host and device.
+  - **Reconnecting (Single Tap)**: Pulsing **Blue Ring (~1.0 Hz)**. Actively initiates connection to bonded hosts.
+  - **Pairing / Sync (Long Press)**: Fast-flashing **Yellow Ring (~3.5 Hz)**. Opens high-frequency connectable discovery and accepts all incoming hosts.
+  - **Connected**: Glowing **Green Ring**. Input streaming is active.
 
 ### Complete Gamepad Controls
 - **D-Pad (Directional Pad)**: Digital Up (▲), Down (▼), Left (◀), and Right (▶).
@@ -26,56 +36,6 @@ Genuine wireless controllers (like the Xbox Wireless Controller Model 1708/1914)
 - **Action Face Buttons**: Color-coded **A**, **B**, **X**, **Y**.
 - **Bumpers & Triggers**: Digital **LB** / **RB** bumpers, and dual-mode **LT** / **RT** triggers (digital button click + full analog brake/accelerator axis sweep).
 - **Menu Controls**: **SELECT**, **START**, and **HOME** (Mode).
-
----
-
-## ⚠️ Caveats, Bluetooth Quirks & Workarounds
-
-### 1. The "Asymmetric Bond / Forget" Limbo Problem
-#### The Problem
-When you remove or unpair a Bluetooth device on one side (either clicking "Forget device" in Windows/Linux settings, or clearing bonds on the Android phone):
-- **Android retains or wipes keys independently**: If Android clears the bond, it deletes the Long-Term Encryption Key (LTK) from `/data/misc/bluetooth/bt_config.conf`.
-- **The PC still caches the old LTK**: The PC's Bluetooth stack (BlueZ on Linux or Windows BT stack) assumes the pairing is still valid.
-- **Silent Handshake Rejection**: When reconnecting, the PC attempts to re-encrypt the link using the old cached key. Android rejects this with a **GATT / SMP Authentication Failure**.
-- **Limbo State**: Because the PC thinks it is already bonded, it **never prompts the user with a new pairing PIN/dialog**. The connection sits in a half-open state: Linux may show `Connected: yes` for the phone's audio profile (`Gamepad - Fold 5 (AVRCP)`), but the controller HID profile remains unauthenticated, and no `/dev/input/js*` device node is created.
-
-#### The Workaround
-To perform a clean re-pair whenever a connection gets desynchronized:
-1. **On Android**: Long-press the Duck icon (Xbox Sync mode). A toast will confirm *"Pairing Sync: Cleared old bonds"*, and the duck ring will flash yellow rapidly.
-2. **On the Host PC (Linux / Windows)**:
-   - On Linux, remove the cached device record completely:
-     ```bash
-     bluetoothctl remove <PHONE_BLUETOOTH_MAC>
-     # Example: bluetoothctl remove CC:F8:26:F3:81:0F
-     ```
-   - On Windows: Go to **Settings > Bluetooth & devices**, find the controller, click the three dots, and select **Remove device**.
-3. **Re-pair Fresh**: Scan for new devices on the host PC. When prompted, confirm the passkey on both devices.
-
----
-
-### 2. Classic Bluetooth vs BLE Profile Separation
-#### The Problem
-Modern smartphones possess a single physical Bluetooth controller with:
-- A **Public Classic MAC Address** (e.g. `CC:F8:26:F3:81:0F`)
-- A **Randomized / Resolvable Private BLE MAC Address** (e.g. `55:E7:63:32:E3:E9`)
-
-If an Android app only implements BLE HOGP (`0x1812`) and the user connects to the phone's preexisting Classic Bluetooth entry in their PC's device list, the PC connects via BR/EDR. BlueZ attaches Android's built-in media AVRCP profile and does not discover any joystick service because the BLE GATT profile is not registered on the Classic SDP record.
-
-#### The Solution (Implemented in Quack-Troller)
-Quack-Troller implements **Dual-Mode** (`BluetoothHidDevice` + `BluetoothGattServer`). It registers the SDP record for `0x1124` directly on the Android Classic Bluetooth stack. When connecting to either MAC address, Linux loads `hid-generic` and registers `/dev/input/js*`.
-
----
-
-### 3. Active Reconnection (Zero-Prompt Quick Connect)
-#### The Problem
-Unlike PCs or game consoles which passively listen for controller connections, host operating systems do not continuously scan for idle BLE peripherals in the background to save host battery. Simply starting BLE advertising from the phone is often insufficient to trigger a reconnect if the host is idle.
-
-#### The Solution (Implemented in Quack-Troller)
-When you short-press the Duck icon (pulsing blue ring), Quack-Troller looks up your bonded host from Android's system storage and actively initiates outgoing connection handshakes over both transports:
-- `hidDevice.connect(bondedHost)`
-- `gattServer.connect(bondedHost, false)`
-
-This wakes up the host's HID driver and binds `/dev/input/js*` in **< 400ms** without requiring any user interaction or confirmation prompts on the host.
 
 ---
 
@@ -145,8 +105,8 @@ When running on local Wi-Fi, the app hosts an embedded REST API at `http://<PHON
 | Method | Endpoint | Description | Example Request Payload |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/status` | Connection state, advertising, bonded devices, and report statistics | None |
-| `POST` | `/connect` | Actively initiate Classic HID and BLE GATT connection to a specific device | `{"address": "14:75:5B:C0:1B:46"}` |
-| `POST` | `/disconnect` | Disconnect current active Bluetooth session | `{}` |
+| `POST` | `/connect` | Actively initiate BLE GATT connection to a specific device | `{"address": "14:75:5B:C0:1B:46"}` |
+| `POST` | `/disconnect` | Disconnect current active Bluetooth session and cease advertising | `{}` |
 | `POST` | `/guide_button` | Trigger synthetic Xbox Guide button interaction | `{"action": "short_press"}` or `{"action": "long_press"}` |
 | `POST` | `/button` | Tap, press, or release a controller button | `{"button": "A", "tapMs": 100}` or `{"button": "X", "pressed": true}` |
 | `POST` | `/stick` | Deflect analog thumbstick (`-1.0` to `1.0`) | `{"stick": "left", "x": 0.8, "y": -0.5}` |
@@ -166,7 +126,7 @@ Verify that your Linux system recognizes the controller and receives input event
 ```bash
 # 1. Check if the Linux kernel registered the joystick device node
 ls -l /dev/input/js*
-cat /proc/bus/input/devices | grep -A 8 -B 2 -i "gamepad\|fold"
+cat /proc/bus/input/devices | grep -A 8 -B 2 -i "gamepad\|fold\|xbox"
 
 # 2. Monitor high-level joystick events
 jstest /dev/input/js1
