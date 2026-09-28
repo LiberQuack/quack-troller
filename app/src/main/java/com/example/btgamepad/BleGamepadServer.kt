@@ -200,6 +200,19 @@ class BleGamepadServer(private val context: Context) {
     }
 
     private val gattCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            super.onServiceAdded(status, service)
+            DebugLogManager.i(TAG, "onServiceAdded: status=$status, service=${service?.uuid}")
+            val nextService = pendingServicesQueue.poll()
+            if (nextService != null) {
+                DebugLogManager.i(TAG, "Adding next queued GATT service: ${nextService.uuid}")
+                gattServer?.addService(nextService)
+            } else {
+                DebugLogManager.i(TAG, "All GATT services (DevInfo, Battery, HOGP) registered successfully. Starting advertising...")
+                startAdvertising()
+            }
+        }
+
         override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
             DebugLogManager.i(TAG, "GATT onConnectionStateChange: device=${device?.name ?: device?.address}, status=$status, newState=$newState")
             when (newState) {
@@ -418,7 +431,6 @@ class BleGamepadServer(private val context: Context) {
 
         advertiser = ad.bluetoothLeAdvertiser
         setupGattServer()
-        startAdvertising()
     }
 
     fun stop() {
@@ -446,36 +458,16 @@ class BleGamepadServer(private val context: Context) {
         _connectionStatus.value = "Stopped"
     }
 
+    private val pendingServicesQueue = java.util.concurrent.ConcurrentLinkedQueue<BluetoothGattService>()
+
     private fun setupGattServer() {
+        gattServer?.close()
         gattServer = bluetoothManager.openGattServer(context, gattCallback) ?: run {
             DebugLogManager.e(TAG, "Failed to openGattServer!")
             return
         }
 
-        // 0. Generic Access Service (GAP 0x1800) with Appearance (0x03C4 = Gamepad) & Device Name
-        val gapService = BluetoothGattService(UUID_SERVICE_GAP, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-        val appearanceChar = BluetoothGattCharacteristic(
-            UUID_CHAR_APPEARANCE,
-            BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ
-        ).apply {
-            // 0x03C4 Gamepad in Little Endian: 0xC4, 0x03
-            value = byteArrayOf(0xC4.toByte(), 0x03.toByte())
-        }
-        val devNameChar = BluetoothGattCharacteristic(
-            UUID_CHAR_DEVICE_NAME,
-            BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ
-        ).apply {
-            value = _currentBluetoothName.value.toByteArray()
-        }
-        gapService.addCharacteristic(appearanceChar)
-        gapService.addCharacteristic(devNameChar)
-        try {
-            gattServer?.addService(gapService)
-        } catch (e: Exception) {
-            DebugLogManager.w(TAG, "GAP service add exception (may be system managed): ${e.message}")
-        }
+        pendingServicesQueue.clear()
 
         // 1. Device Information Service (PnP ID spoofing: VID 0x045E MSFT, PID 0x02FD Xbox Wireless)
         val devInfoService = BluetoothGattService(UUID_SERVICE_DEV_INFO, BluetoothGattService.SERVICE_TYPE_PRIMARY)
@@ -485,7 +477,6 @@ class BleGamepadServer(private val context: Context) {
             BluetoothGattCharacteristic.PROPERTY_READ,
             BluetoothGattCharacteristic.PERMISSION_READ
         ).apply {
-            // Source: 0x02 (USB-IF), Vendor: 0x045E (MSFT), Product: 0x02FD (Xbox Wireless), Version: 0x0100
             value = byteArrayOf(0x02, 0x5E, 0x04, 0xFD.toByte(), 0x02, 0x00, 0x01)
         }
 
@@ -499,7 +490,7 @@ class BleGamepadServer(private val context: Context) {
 
         devInfoService.addCharacteristic(pnpChar)
         devInfoService.addCharacteristic(mfrChar)
-        gattServer?.addService(devInfoService)
+        pendingServicesQueue.add(devInfoService)
 
         // 2. Battery Service (100% capacity)
         val batteryService = BluetoothGattService(UUID_SERVICE_BATTERY, BluetoothGattService.SERVICE_TYPE_PRIMARY)
@@ -511,7 +502,7 @@ class BleGamepadServer(private val context: Context) {
             value = byteArrayOf(0x64) // 100%
         }
         batteryService.addCharacteristic(batteryLevelChar)
-        gattServer?.addService(batteryService)
+        pendingServicesQueue.add(batteryService)
 
         // 3. Human Interface Device (HOGP) Service
         val hidService = BluetoothGattService(UUID_SERVICE_HOGP, BluetoothGattService.SERVICE_TYPE_PRIMARY)
@@ -521,7 +512,6 @@ class BleGamepadServer(private val context: Context) {
             BluetoothGattCharacteristic.PROPERTY_READ,
             BluetoothGattCharacteristic.PERMISSION_READ
         ).apply {
-            // bcdHID: 0x0111, bCountryCode: 0x00, Flags: 0x02 (NormallyConnectable)
             value = byteArrayOf(0x11, 0x01, 0x00, 0x02)
         }
 
@@ -544,7 +534,7 @@ class BleGamepadServer(private val context: Context) {
             BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
             BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE
         ).apply {
-            value = byteArrayOf(0x01) // Report Protocol Mode
+            value = byteArrayOf(0x01)
         }
 
         val reportChar = BluetoothGattCharacteristic(
@@ -558,7 +548,7 @@ class BleGamepadServer(private val context: Context) {
                 UUID_DESC_REPORT_REF,
                 BluetoothGattDescriptor.PERMISSION_READ
             ).apply {
-                value = byteArrayOf(0x01, 0x01) // Report ID 1, Type Input
+                value = byteArrayOf(0x01, 0x01)
             }
             addDescriptor(reportRefDesc)
 
@@ -578,8 +568,14 @@ class BleGamepadServer(private val context: Context) {
         hidService.addCharacteristic(hidCtrlChar)
         hidService.addCharacteristic(protoModeChar)
         hidService.addCharacteristic(reportChar)
-        gattServer?.addService(hidService)
-        DebugLogManager.i(TAG, "GATT services (DevInfo, Battery, HOGP) registered successfully")
+        pendingServicesQueue.add(hidService)
+
+        // Kick off sequential addition with first service
+        val firstService = pendingServicesQueue.poll()
+        if (firstService != null) {
+            DebugLogManager.i(TAG, "Adding initial GATT service: ${firstService.uuid}")
+            gattServer?.addService(firstService)
+        }
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
