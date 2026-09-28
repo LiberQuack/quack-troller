@@ -255,7 +255,7 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                         bleServer.onGuideShortPress()
                     },
                     onLongPress = {
-                        Toast.makeText(context, "Pairing Mode: Open Discovery", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Cleared paired hosts • Pairing / Sync", Toast.LENGTH_SHORT).show()
                         bleServer.onGuideLongPress()
                     }
                 )
@@ -311,25 +311,24 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
             // Left Shoulders: LT Trigger & LB Bumper
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TriggerButton("LT") { pressed, value ->
-                    ltValue = value
-                    updateButton(BleGamepadServer.BTN_LT, pressed)
+                    ltValue = if (pressed) value else 0f
                 }
                 BumperButton("LB") { updateButton(BleGamepadServer.BTN_LB, it) }
             }
 
-            // Center System Buttons: Select, Home, Start
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SystemButton("SELECT") { updateButton(BleGamepadServer.BTN_SELECT, it) }
-                SystemButton("HOME", isHome = true) { updateButton(BleGamepadServer.BTN_MODE, it) }
-                SystemButton("START") { updateButton(BleGamepadServer.BTN_START, it) }
+            // Center System Buttons: View, Guide, Share, Menu
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SystemButton("VIEW") { updateButton(BleGamepadServer.BTN_VIEW, it) }
+                SystemButton("GUIDE", isHome = true) { updateButton(BleGamepadServer.BTN_GUIDE, it) }
+                SystemButton("SHARE") { updateButton(BleGamepadServer.BTN_SHARE, it) }
+                SystemButton("MENU") { updateButton(BleGamepadServer.BTN_MENU, it) }
             }
 
             // Right Shoulders: RB Bumper & RT Trigger
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 BumperButton("RB") { updateButton(BleGamepadServer.BTN_RB, it) }
                 TriggerButton("RT") { pressed, value ->
-                    rtValue = value
-                    updateButton(BleGamepadServer.BTN_RT, pressed)
+                    rtValue = if (pressed) value else 0f
                 }
             }
         }
@@ -350,8 +349,8 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 DPad(
-                    onDirectionChange = { normX, normY ->
-                        leftStick = Offset(normX, normY)
+                    onButtonChange = { mask, pressed ->
+                        updateButton(mask, pressed)
                     }
                 )
 
@@ -359,7 +358,7 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                     label = "LS",
                     modifier = Modifier.size(136.dp),
                     onValueChange = { nx, ny -> leftStick = Offset(nx, ny) },
-                    onL3Change = { updateButton(BleGamepadServer.BTN_L3, it) }
+                    onL3Change = { updateButton(BleGamepadServer.BTN_LSB, it) }
                 )
             }
 
@@ -372,7 +371,7 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                     label = "RS",
                     modifier = Modifier.size(136.dp),
                     onValueChange = { nx, ny -> rightStick = Offset(nx, ny) },
-                    onL3Change = { updateButton(BleGamepadServer.BTN_R3, it) }
+                    onL3Change = { updateButton(BleGamepadServer.BTN_RSB, it) }
                 )
 
                 FaceButtons(
@@ -733,20 +732,9 @@ fun QuackGuideButton(
     }
 }
 
-// Directional Pad (Forward / Backward / Left / Right)
+// Directional Pad (D-Pad Up / Down / Left / Right)
 @Composable
-fun DPad(onDirectionChange: (Float, Float) -> Unit) {
-    var up by remember { mutableStateOf(false) }
-    var down by remember { mutableStateOf(false) }
-    var left by remember { mutableStateOf(false) }
-    var right by remember { mutableStateOf(false) }
-
-    LaunchedEffect(up, down, left, right) {
-        val dx = (if (right) 1.0f else 0f) + (if (left) -1.0f else 0f)
-        val dy = (if (down) 1.0f else 0f) + (if (up) -1.0f else 0f)
-        onDirectionChange(dx, dy)
-    }
-
+fun DPad(onButtonChange: (Int, Boolean) -> Unit) {
     Box(
         modifier = Modifier
             .size(136.dp)
@@ -754,14 +742,22 @@ fun DPad(onDirectionChange: (Float, Float) -> Unit) {
             .background(Color(0xFF20202A)),
         contentAlignment = Alignment.Center
     ) {
-        // UP / Forward Button
-        DPadArrow("▲", Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) { up = it }
-        // DOWN / Backward Button
-        DPadArrow("▼", Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) { down = it }
-        // LEFT Button
-        DPadArrow("◀", Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { left = it }
-        // RIGHT Button
-        DPadArrow("▶", Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { right = it }
+        // UP Button (Button 12)
+        DPadArrow("▲", Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) {
+            onButtonChange(BleGamepadServer.BTN_DPAD_UP, it)
+        }
+        // DOWN Button (Button 13)
+        DPadArrow("▼", Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) {
+            onButtonChange(BleGamepadServer.BTN_DPAD_DOWN, it)
+        }
+        // LEFT Button (Button 14)
+        DPadArrow("◀", Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) {
+            onButtonChange(BleGamepadServer.BTN_DPAD_LEFT, it)
+        }
+        // RIGHT Button (Button 15)
+        DPadArrow("▶", Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) {
+            onButtonChange(BleGamepadServer.BTN_DPAD_RIGHT, it)
+        }
 
         // Center visual core
         Box(
@@ -799,7 +795,7 @@ fun DPadArrow(symbol: String, modifier: Modifier = Modifier, onStateChange: (Boo
     }
 }
 
-// Analog Thumbstick with L3/R3 click support
+// Analog Thumbstick with L3/R3 click support, radial deadzone & circle clamping
 @Composable
 fun Thumbstick(
     label: String,
@@ -808,6 +804,7 @@ fun Thumbstick(
     onL3Change: (Boolean) -> Unit = {}
 ) {
     val maxRadius = 140f
+    val deadzonePercent = 0.10f
     var offset by remember { mutableStateOf(Offset.Zero) }
 
     Box(
@@ -836,9 +833,14 @@ fun Thumbstick(
                             Offset((newOffset.x / distance) * maxRadius, (newOffset.y / distance) * maxRadius)
                         }
 
-                        val normX = (offset.x / maxRadius).let { if (kotlin.math.abs(it) < 0.05f) 0f else it }
-                        val normY = (offset.y / maxRadius).let { if (kotlin.math.abs(it) < 0.05f) 0f else it }
-                        onValueChange(normX, normY)
+                        if (distance < maxRadius * deadzonePercent) {
+                            onValueChange(0f, 0f)
+                        } else {
+                            val clampedDist = distance.coerceAtMost(maxRadius)
+                            val normX = (offset.x / distance) * (clampedDist / maxRadius)
+                            val normY = (offset.y / distance) * (clampedDist / maxRadius)
+                            onValueChange(normX, normY)
+                        }
                     }
                 )
             },
@@ -990,7 +992,7 @@ fun SystemButton(label: String, isHome: Boolean = false, onStateChange: (Boolean
 
     Box(
         modifier = Modifier
-            .size(width = if (isHome) 48.dp else 64.dp, height = 30.dp)
+            .size(width = if (isHome) 46.dp else 50.dp, height = 30.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(if (isPressed) Color(0xFF7E57C2) else Color(0xFF2B2836))
             .border(1.dp, Color(0xFF453F57), RoundedCornerShape(8.dp))

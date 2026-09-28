@@ -19,7 +19,7 @@ By focusing exclusively on **BLE HOGP**, Quack-Troller eliminates dual-mode L2CA
   - The controller will not enter zombie reconnect loops.
 - **Pairing Mode Accepts All Connections**:
   - When in `PAIRING` mode (Guide long-press / sync), the controller accepts incoming connections in **all scenarios no matter what**.
-  - Auto-confirms incoming Bluetooth pairing requests (`ACTION_PAIRING_REQUEST`) and suppresses confirmation prompts.
+  - Auto-confirms incoming Bluetooth pairing requests (`ACTION_PAIRING_REQUEST`) and suppresses confirmation prompts using `AutoPairAccessibilityService`.
   - Handles characteristic and descriptor reads/writes gracefully without dropping bonds.
 
 ### Authentic Xbox Guide Button Interaction
@@ -27,7 +27,7 @@ By focusing exclusively on **BLE HOGP**, Quack-Troller eliminates dual-mode L2CA
 - **8-Bit Retro Duck Icon**:
   - **OFF / Disconnected**: Dimmed icon with no border (transparent). Low power mode.
   - **Reconnecting (Single Tap)**: Pulsing **Blue Ring (~1.0 Hz)**. Actively initiates connection to bonded hosts.
-  - **Pairing / Sync (Long Press)**: Fast-flashing **Yellow Ring (~3.5 Hz)**. Opens high-frequency connectable discovery and accepts all incoming hosts.
+  - **Pairing / Sync (Long Press)**: Fast-flashing **Yellow Ring (~3.5 Hz)**. Automatically unpairs/clears previously bonded hosts, opens high-frequency connectable discovery, and accepts incoming connections from new hosts.
   - **Connected**: Glowing **Green Ring**. Input streaming is active.
 
 ### Complete Gamepad Controls
@@ -42,7 +42,8 @@ By focusing exclusively on **BLE HOGP**, Quack-Troller eliminates dual-mode L2CA
 ## 🚀 Installation & Deployment
 
 > [!IMPORTANT]
-> When installing the APK via ADB, **always pass the argument `--user 0`**. On modern Samsung devices (like Galaxy Z Fold 5 running One UI 6+ / Android 14+), omitting `--user 0` can result in multi-user profile installation failures or missing system Bluetooth permissions.
+> 1. **Always specify `--user 0`**: When installing the APK via ADB, **always pass the argument `--user 0`**. On modern Samsung devices (like Galaxy Z Fold 5 running One UI 6+ / Android 14+), omitting `--user 0` can result in multi-user profile installation failures or missing system Bluetooth permissions.
+> 2. **Grant Accessibility Permissions Every Time App is Installed**: Every time the app is installed or updated via ADB, Android resets or disables accessibility service permissions. You **must grant accessibility permissions to `com.example.btgamepad/.AutoPairAccessibilityService`** via ADB immediately after installation so that incoming Bluetooth pairing prompts and dialogs are automatically confirmed hands-free.
 
 ### Build and Install via ADB
 
@@ -56,7 +57,21 @@ adb -s <DEVICE_SERIAL_OR_IP> install --user 0 -r app/build/outputs/apk/debug/app
 # Example:
 adb -s RFCW712NTZV install --user 0 -r app/build/outputs/apk/debug/app-debug.apk
 
-# 3. Launch MainActivity
+# 3. Grant Accessibility Service Permissions (REQUIRED every time app is installed/reinstalled)
+adb -s <DEVICE_SERIAL_OR_IP> shell settings put secure enabled_accessibility_services com.example.btgamepad/.AutoPairAccessibilityService
+adb -s <DEVICE_SERIAL_OR_IP> shell settings put secure accessibility_enabled 1
+
+# Example:
+adb -s RFCW712NTZV shell settings put secure enabled_accessibility_services com.example.btgamepad/.AutoPairAccessibilityService
+adb -s RFCW712NTZV shell settings put secure accessibility_enabled 1
+
+# Optional on Android 13+ (if configuring accessibility via system UI):
+adb -s <DEVICE_SERIAL_OR_IP> shell appops set com.example.btgamepad ACCESS_RESTRICTED_SETTINGS allow
+
+# 4. Launch MainActivity
+adb -s <DEVICE_SERIAL_OR_IP> shell am start -n com.example.btgamepad/.MainActivity
+
+# Example:
 adb -s RFCW712NTZV shell am start -n com.example.btgamepad/.MainActivity
 ```
 

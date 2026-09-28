@@ -275,22 +275,23 @@ class DebugHttpServer(
             val json = JSONObject(body)
             val btnName = json.getString("button").uppercase()
             val mask = when (btnName) {
-                "A", "SOUTH" -> BleGamepadServer.BTN_A
-                "B", "EAST" -> BleGamepadServer.BTN_B
-                "C" -> BleGamepadServer.BTN_C
-                "X", "NORTH" -> BleGamepadServer.BTN_X
-                "Y", "WEST" -> BleGamepadServer.BTN_Y
-                "Z" -> BleGamepadServer.BTN_Z
-                "LB", "L1" -> BleGamepadServer.BTN_LB
-                "RB", "R1" -> BleGamepadServer.BTN_RB
-                "LT", "L2" -> BleGamepadServer.BTN_LT
-                "RT", "R2" -> BleGamepadServer.BTN_RT
-                "SELECT", "BACK" -> BleGamepadServer.BTN_SELECT
-                "START" -> BleGamepadServer.BTN_START
-                "MODE", "HOME", "GUIDE" -> BleGamepadServer.BTN_MODE
-                "L3", "THUMBL" -> BleGamepadServer.BTN_L3
-                "R3", "THUMBR" -> BleGamepadServer.BTN_R3
-                "EXTRA" -> BleGamepadServer.BTN_EXTRA
+                "A", "SOUTH", "BTN_A" -> BleGamepadServer.BTN_A
+                "B", "EAST", "BTN_B" -> BleGamepadServer.BTN_B
+                "X", "NORTH", "BTN_X" -> BleGamepadServer.BTN_X
+                "Y", "WEST", "BTN_Y" -> BleGamepadServer.BTN_Y
+                "LB", "L1", "LEFT_BUMPER" -> BleGamepadServer.BTN_LB
+                "RB", "R1", "RIGHT_BUMPER" -> BleGamepadServer.BTN_RB
+                "VIEW", "BACK", "SELECT", "BTN_VIEW" -> BleGamepadServer.BTN_VIEW
+                "MENU", "START", "BTN_MENU" -> BleGamepadServer.BTN_MENU
+                "GUIDE", "MODE", "HOME", "XBOX" -> BleGamepadServer.BTN_GUIDE
+                "LSB", "L3", "THUMBL" -> BleGamepadServer.BTN_LSB
+                "RSB", "R3", "THUMBR" -> BleGamepadServer.BTN_RSB
+                "DPAD_UP", "UP" -> BleGamepadServer.BTN_DPAD_UP
+                "DPAD_DOWN", "DOWN" -> BleGamepadServer.BTN_DPAD_DOWN
+                "DPAD_LEFT", "LEFT" -> BleGamepadServer.BTN_DPAD_LEFT
+                "DPAD_RIGHT", "RIGHT" -> BleGamepadServer.BTN_DPAD_RIGHT
+                "SHARE" -> BleGamepadServer.BTN_SHARE
+                "LT", "L2", "RT", "R2" -> 0
                 else -> 0
             }
 
