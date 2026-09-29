@@ -251,7 +251,8 @@ class DebugHttpServer(
             val lt = json.optDouble("lt", bleServer.currentLt.toDouble()).toFloat()
             val rt = json.optDouble("rt", bleServer.currentRt.toDouble()).toFloat()
 
-            val success = bleServer.sendReport(buttons, lx, ly, rx, ry, lt, rt)
+            val dpadHat = json.optInt("dpadHat", 0).toByte()
+            val success = bleServer.sendReport(buttons, lx, ly, rx, ry, lt, rt, dpadHat)
             JSONObject().apply {
                 put("success", success)
                 put("buttonsHex", "0x" + Integer.toHexString(buttons))

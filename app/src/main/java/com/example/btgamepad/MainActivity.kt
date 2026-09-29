@@ -20,6 +20,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import kotlinx.coroutines.launch
+import kotlin.math.hypot
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -183,6 +187,16 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
         buttons = if (pressed) buttons or mask else buttons and mask.inv()
     }
 
+    val faceButtonsMask = BleGamepadServer.BTN_A or BleGamepadServer.BTN_B or BleGamepadServer.BTN_X or BleGamepadServer.BTN_Y
+    fun updateFaceButtons(activeMask: Int) {
+        buttons = (buttons and faceButtonsMask.inv()) or (activeMask and faceButtonsMask)
+    }
+
+    val dpadMask = BleGamepadServer.BTN_DPAD_UP or BleGamepadServer.BTN_DPAD_DOWN or BleGamepadServer.BTN_DPAD_LEFT or BleGamepadServer.BTN_DPAD_RIGHT
+    fun updateDpadButtons(activeMask: Int) {
+        buttons = (buttons and dpadMask.inv()) or (activeMask and dpadMask)
+    }
+
     // Connect Device Selection Dialog
     if (showConnectDialog) {
         ConnectDeviceDialog(
@@ -302,84 +316,99 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // Upper Shoulder & Trigger Controls + Center System Buttons
-        Row(
+        // Center System Buttons: View, Guide, Share, Menu
+        Box(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            contentAlignment = Alignment.Center
         ) {
-            // Left Shoulders: LT Trigger & LB Bumper
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TriggerButton("LT") { pressed, value ->
-                    ltValue = if (pressed) value else 0f
-                }
-                BumperButton("LB") { updateButton(BleGamepadServer.BTN_LB, it) }
-            }
-
-            // Center System Buttons: View, Guide, Share, Menu
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SystemButton("VIEW") { updateButton(BleGamepadServer.BTN_VIEW, it) }
                 SystemButton("GUIDE", isHome = true) { updateButton(BleGamepadServer.BTN_GUIDE, it) }
                 SystemButton("SHARE") { updateButton(BleGamepadServer.BTN_SHARE, it) }
                 SystemButton("MENU") { updateButton(BleGamepadServer.BTN_MENU, it) }
-            }
-
-            // Right Shoulders: RB Bumper & RT Trigger
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                BumperButton("RB") { updateButton(BleGamepadServer.BTN_RB, it) }
-                TriggerButton("RT") { pressed, value ->
-                    rtValue = if (pressed) value else 0f
-                }
             }
         }
 
         Spacer(modifier = Modifier.weight(1f))
 
         // Main Controls Row:
-        // Left: D-Pad (Forward/Left/Right/Down) + Left Stick
-        // Right: Right Stick + Action Face Buttons (Y, X, B, A)
+        // Left Column: Shoulder Touchpad (LT/LB) above Directional Touchpad & Left Thumbstick
+        // Right Column: Shoulder Touchpad (RB/RT) above Right Thumbstick & Action Touchpad (ABXY)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Bottom
         ) {
-            // Left Group: Directional Pad (D-Pad) and Left Analog Thumbstick
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // Left Column
+            Column(
+                horizontalAlignment = Alignment.Start,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                DPad(
-                    onButtonChange = { mask, pressed ->
-                        updateButton(mask, pressed)
+                ShoulderTouchpad(
+                    side = ShoulderSide.LEFT,
+                    width = 262.5.dp, // 1.25x ABXY width
+                    height = 75.dp,
+                    onBumperChange = { updateButton(BleGamepadServer.BTN_LB, it) },
+                    onTriggerChange = { pressed, value ->
+                        ltValue = if (pressed) value else 0f
                     }
                 )
 
-                Thumbstick(
-                    label = "LS",
-                    modifier = Modifier.size(136.dp),
-                    onValueChange = { nx, ny -> leftStick = Offset(nx, ny) },
-                    onL3Change = { updateButton(BleGamepadServer.BTN_LSB, it) }
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    DirectionalTouchpad(
+                        modifier = Modifier.padding(bottom = 52.dp),
+                        size = 210.dp,
+                        onButtonsUpdated = { newMask ->
+                            updateDpadButtons(newMask)
+                        }
+                    )
+
+                    Thumbstick(
+                        label = "LS",
+                        size = 204.dp,
+                        onValueChange = { nx, ny -> leftStick = Offset(nx, ny) },
+                        onL3Change = { updateButton(BleGamepadServer.BTN_LSB, it) }
+                    )
+                }
             }
 
-            // Right Group: Right Analog Thumbstick and Action Face Buttons
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // Right Column
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Thumbstick(
-                    label = "RS",
-                    modifier = Modifier.size(136.dp),
-                    onValueChange = { nx, ny -> rightStick = Offset(nx, ny) },
-                    onL3Change = { updateButton(BleGamepadServer.BTN_RSB, it) }
+                ShoulderTouchpad(
+                    side = ShoulderSide.RIGHT,
+                    width = 262.5.dp, // 1.25x ABXY width
+                    height = 75.dp,
+                    onBumperChange = { updateButton(BleGamepadServer.BTN_RB, it) },
+                    onTriggerChange = { pressed, value ->
+                        rtValue = if (pressed) value else 0f
+                    }
                 )
 
-                FaceButtons(
-                    onA = { updateButton(BleGamepadServer.BTN_A, it) },
-                    onB = { updateButton(BleGamepadServer.BTN_B, it) },
-                    onX = { updateButton(BleGamepadServer.BTN_X, it) },
-                    onY = { updateButton(BleGamepadServer.BTN_Y, it) }
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    Thumbstick(
+                        label = "RS",
+                        size = 204.dp,
+                        onValueChange = { nx, ny -> rightStick = Offset(nx, ny) },
+                        onL3Change = { updateButton(BleGamepadServer.BTN_RSB, it) }
+                    )
+
+                    XboxTouchpad(
+                        modifier = Modifier.padding(bottom = 52.dp),
+                        size = 210.dp,
+                        onButtonsUpdated = { newMask ->
+                            updateFaceButtons(newMask)
+                        }
+                    )
+                }
             }
         }
     }
@@ -795,80 +824,106 @@ fun DPadArrow(symbol: String, modifier: Modifier = Modifier, onStateChange: (Boo
     }
 }
 
-// Analog Thumbstick with L3/R3 click support, radial deadzone & circle clamping
+// Analog Thumbstick with L3/R3 click support, radial deadzone & circle clamping (1.5x scaled)
 @Composable
 fun Thumbstick(
     label: String,
     modifier: Modifier = Modifier,
+    size: androidx.compose.ui.unit.Dp = 204.dp,
     onValueChange: (Float, Float) -> Unit,
     onL3Change: (Boolean) -> Unit = {}
 ) {
-    val maxRadius = 140f
+    val coroutineScope = rememberCoroutineScope()
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val sizePx = with(density) { size.toPx() }
+    val defaultCenter = Offset(sizePx / 2f, sizePx / 2f)
+    val nubSize = size * (84f / 204f) // Proportional 84dp for 204dp outer size (1.5x of 56dp)
+    val nubSizePx = with(density) { nubSize.toPx() }
+    val maxRadius = (sizePx - nubSizePx) / 2f
     val deadzonePercent = 0.10f
+    val deadzonePx = maxRadius * deadzonePercent
+
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var isClicked by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
+            .size(size)
             .clip(CircleShape)
             .background(Color(0xFF22222E))
-            .border(2.dp, Color(0xFF333344), CircleShape)
+            .border(3.dp, Color(0xFF333344), CircleShape)
             .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragEnd = {
-                        offset = Offset.Zero
-                        onValueChange(0f, 0f)
-                    },
-                    onDragCancel = {
-                        offset = Offset.Zero
-                        onValueChange(0f, 0f)
-                    },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        val newOffset = offset + dragAmount
-                        val distance = sqrt(newOffset.x * newOffset.x + newOffset.y * newOffset.y)
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val touchDownTime = System.currentTimeMillis()
+                    var hasDragged = false
 
-                        offset = if (distance <= maxRadius) {
-                            newOffset
-                        } else {
-                            Offset((newOffset.x / distance) * maxRadius, (newOffset.y / distance) * maxRadius)
+                    fun updateThumbPosition(currentPos: Offset) {
+                        val delta = currentPos - defaultCenter
+                        val distance = hypot(delta.x, delta.y)
+                        if (distance > 10f) {
+                            hasDragged = true
                         }
 
-                        if (distance < maxRadius * deadzonePercent) {
+                        val clampedDist = distance.coerceAtMost(maxRadius)
+                        offset = if (distance > 0f) {
+                            Offset((delta.x / distance) * clampedDist, (delta.y / distance) * clampedDist)
+                        } else {
+                            Offset.Zero
+                        }
+
+                        if (distance < deadzonePx) {
                             onValueChange(0f, 0f)
                         } else {
-                            val clampedDist = distance.coerceAtMost(maxRadius)
-                            val normX = (offset.x / distance) * (clampedDist / maxRadius)
-                            val normY = (offset.y / distance) * (clampedDist / maxRadius)
+                            val normX = (delta.x / distance) * (clampedDist / maxRadius)
+                            val normY = (delta.y / distance) * (clampedDist / maxRadius)
                             onValueChange(normX, normY)
                         }
                     }
-                )
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        var isClicked by remember { mutableStateOf(false) }
 
-        Box(
-            modifier = Modifier
-                .offset { IntOffset(offset.x.roundToInt(), offset.y.roundToInt()) }
-                .size(56.dp)
-                .clip(CircleShape)
-                .background(if (isClicked) Color(0xFF1E88E5) else Color(0xFF3949AB))
-                .border(2.dp, Color(0xFF5C6BC0), CircleShape)
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onPress = {
+                    updateThumbPosition(down.position)
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!pointer.pressed) break
+
+                        updateThumbPosition(pointer.position)
+                    }
+
+                    val duration = System.currentTimeMillis() - touchDownTime
+                    if (!hasDragged && duration < 250) {
+                        // Quick tap on stick = L3/R3 click!
+                        coroutineScope.launch {
                             isClicked = true
                             onL3Change(true)
-                            tryAwaitRelease()
+                            delay(120)
                             isClicked = false
                             onL3Change(false)
                         }
-                    )
-                },
+                    }
+
+                    offset = Offset.Zero
+                    onValueChange(0f, 0f)
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(offset.x.roundToInt(), offset.y.roundToInt()) }
+                .size(nubSize)
+                .clip(CircleShape)
+                .background(if (isClicked) Color(0xFF1E88E5) else Color(0xFF3949AB))
+                .border(3.dp, Color(0xFF5C6BC0), CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            Text(label, color = Color.White, fontSize = 12.sp)
+            Text(
+                label,
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+            )
         }
     }
 }

@@ -32,26 +32,34 @@ enum class ControllerState {
 }
 
 object XboxButtons {
-    const val A          = 1 shl 0  // Byte 0, Bit 0 (0x0001) -> BTN_A / BTN_SOUTH (304)
-    const val B          = 1 shl 1  // Byte 0, Bit 1 (0x0002) -> BTN_B / BTN_EAST (305)
-    const val X          = 1 shl 2  // Byte 0, Bit 2 (0x0004) -> BTN_X / BTN_NORTH (307)
-    const val Y          = 1 shl 3  // Byte 0, Bit 3 (0x0008) -> BTN_Y / BTN_WEST (308)
-    const val LB         = 1 shl 4  // Byte 0, Bit 4 (0x0010) -> BTN_TL (310)
-    const val RB         = 1 shl 5  // Byte 0, Bit 5 (0x0020) -> BTN_TR (311)
-    const val VIEW       = 1 shl 6  // Byte 0, Bit 6 (0x0040) -> BTN_SELECT (314)
-    const val MENU       = 1 shl 7  // Byte 0, Bit 7 (0x0080) -> BTN_START (315)
-    const val GUIDE      = 1 shl 8  // Byte 1, Bit 0 (0x0100) -> BTN_MODE (316)
-    const val LSB        = 1 shl 9  // Byte 1, Bit 1 (0x0200) -> BTN_THUMBL (317)
-    const val RSB        = 1 shl 10 // Byte 1, Bit 2 (0x0400) -> BTN_THUMBR (318)
-    const val DPAD_UP    = 1 shl 11 // Byte 1, Bit 3 (0x0800) -> BTN_DPAD_UP (544)
-    const val DPAD_DOWN  = 1 shl 12 // Byte 1, Bit 4 (0x1000) -> BTN_DPAD_DOWN (545)
-    const val DPAD_LEFT  = 1 shl 13 // Byte 1, Bit 5 (0x2000) -> BTN_DPAD_LEFT (546)
-    const val DPAD_RIGHT = 1 shl 14 // Byte 1, Bit 6 (0x4000) -> BTN_DPAD_RIGHT (547)
-    const val SHARE      = 1 shl 15 // Byte 1, Bit 7 (0x8000) -> KEY_RECORD
+    // Linux evdev & Chromium Standard Gamepad mapping for 045E:02FD:
+    const val A          = 1 shl 0  // input.buttons[0]  (BTN_A / 304)       -> Standard Gamepad B0 (A)
+    const val B          = 1 shl 1  // input.buttons[1]  (BTN_B / 305)       -> Standard Gamepad B1 (B)
+    const val C          = 1 shl 2  // input.buttons[2]  (BTN_C / 306)
+    const val X          = 1 shl 3  // input.buttons[3]  (BTN_X / 307)       -> Standard Gamepad B2 (X)
+    const val Y          = 1 shl 4  // input.buttons[4]  (BTN_Y / 308)       -> Standard Gamepad B3 (Y)
+    const val Z          = 1 shl 5  // input.buttons[5]  (BTN_Z / 309)
+    const val LB         = 1 shl 6  // input.buttons[6]  (BTN_TL / 310)      -> Standard Gamepad B4 (LB)
+    const val RB         = 1 shl 7  // input.buttons[7]  (BTN_TR / 311)      -> Standard Gamepad B5 (RB)
+    const val LT_DIGITAL = 1 shl 8  // input.buttons[8]  (BTN_TL2 / 312)
+    const val RT_DIGITAL = 1 shl 9  // input.buttons[9]  (BTN_TR2 / 313)
+    const val VIEW       = 1 shl 10 // input.buttons[10] (BTN_SELECT / 314)  -> Standard Gamepad B8 (View)
+    const val MENU       = 1 shl 11 // input.buttons[11] (BTN_START / 315)   -> Standard Gamepad B9 (Menu)
+    const val GUIDE      = 1 shl 12 // input.buttons[12] (BTN_MODE / 316)    -> Standard Gamepad B16 (Xbox)
+    const val LSB        = 1 shl 13 // input.buttons[13] (BTN_THUMBL / 317)  -> Standard Gamepad B10 (L3)
+    const val RSB        = 1 shl 14 // input.buttons[14] (BTN_THUMBR / 318)  -> Standard Gamepad B11 (R3)
+    const val SHARE      = 1 shl 15 // input.buttons[15] (BTN_EXTRA / 319)   -> Standard Gamepad B17 (Share)
+
+    // Virtual D-Pad flags for internal Hat switch calculation
+    const val DPAD_UP    = 1 shl 16
+    const val DPAD_DOWN  = 1 shl 17
+    const val DPAD_LEFT  = 1 shl 18
+    const val DPAD_RIGHT = 1 shl 19
 }
 
 class GamepadState {
     var buttons: Int = 0
+    var dpadHat: Byte = 0
     var leftStickX: Byte = 128.toByte()
     var leftStickY: Byte = 128.toByte()
     var rightStickX: Byte = 128.toByte()
@@ -60,16 +68,45 @@ class GamepadState {
     var rightTrigger: Byte = 0.toByte()
 
     fun buildReport(): ByteArray {
+        val calculatedHat = if (dpadHat != 0.toByte()) {
+            dpadHat
+        } else {
+            calculateHat(buttons)
+        }
+        val digitalButtons = buttons and 0xFFFF
+
         return byteArrayOf(
-            (buttons and 0xFF).toByte(),          // Byte 0: Buttons 1-8
-            ((buttons shr 8) and 0xFF).toByte(),  // Byte 1: Buttons 9-16
-            leftStickX,                           // Byte 2: LS-X
-            leftStickY,                           // Byte 3: LS-Y
-            rightStickX,                          // Byte 4: RS-X
-            rightStickY,                          // Byte 5: RS-Y
-            leftTrigger,                          // Byte 6: LT (Brake)
-            rightTrigger                          // Byte 7: RT (Accelerator)
+            (digitalButtons and 0xFF).toByte(),          // Byte 0: Buttons 1-8
+            ((digitalButtons shr 8) and 0xFF).toByte(),  // Byte 1: Buttons 9-16
+            calculatedHat,                               // Byte 2: D-Pad Hat Switch (1..8, 0=center)
+            leftStickX,                                  // Byte 3: LS-X
+            leftStickY,                                  // Byte 4: LS-Y
+            rightStickX,                                 // Byte 5: RS-X
+            rightStickY,                                 // Byte 6: RS-Y
+            leftTrigger,                                 // Byte 7: LT (Brake)
+            rightTrigger                                 // Byte 8: RT (Accelerator)
         )
+    }
+
+    companion object {
+        fun calculateHat(buttons: Int): Byte {
+            val up = (buttons and XboxButtons.DPAD_UP) != 0
+            val down = (buttons and XboxButtons.DPAD_DOWN) != 0
+            val left = (buttons and XboxButtons.DPAD_LEFT) != 0
+            val right = (buttons and XboxButtons.DPAD_RIGHT) != 0
+
+            return when {
+                up && right -> 2.toByte()
+                down && right -> 4.toByte()
+                down && left -> 6.toByte()
+                up && left -> 8.toByte()
+                up -> 1.toByte()
+                right -> 3.toByte()
+                down -> 5.toByte()
+                left -> 7.toByte()
+                else -> 0.toByte()
+            }
+        }
     }
 }
 
@@ -85,7 +122,7 @@ class BleGamepadServer(private val context: Context) {
         private set
 
     private var inputReportChar: BluetoothGattCharacteristic? = null
-    private var lastReportBytes = ByteArray(8) { 0 }
+    private var lastReportBytes = ByteArray(9) { 0 }
 
     private val _connectionStatus = MutableStateFlow("Idle")
     val connectionStatus: StateFlow<String> = _connectionStatus.asStateFlow()
@@ -256,7 +293,7 @@ class BleGamepadServer(private val context: Context) {
         val UUID_DESC_CCCD: UUID        = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB") // 0x2902
         val UUID_DESC_REPORT_REF: UUID  = UUID.fromString("00002908-0000-1000-8000-00805F9B34FB")
 
-        // 8-byte HID Gamepad Report Descriptor (Usage Page Gamepad, 16 Buttons, 4 Axes, 2 Triggers)
+        // 9-byte HID Gamepad Report Descriptor (Usage Page Gamepad, 16 Buttons, 1 Hat Switch, 4 Axes, 2 Triggers)
         val GAMEPAD_REPORT_MAP = byteArrayOf(
             0x05.toByte(), 0x01.toByte(), // USAGE_PAGE (Generic Desktop)
             0x09.toByte(), 0x05.toByte(), // USAGE (Game Pad)
@@ -271,6 +308,20 @@ class BleGamepadServer(private val context: Context) {
             0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
             0x95.toByte(), 0x10.toByte(), //   REPORT_COUNT (16)
             0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
+            // Hat switch (D-Pad)
+            0x05.toByte(), 0x01.toByte(), //   USAGE_PAGE (Generic Desktop)
+            0x09.toByte(), 0x39.toByte(), //   USAGE (Hat switch)
+            0x15.toByte(), 0x01.toByte(), //   LOGICAL_MINIMUM (1)
+            0x25.toByte(), 0x08.toByte(), //   LOGICAL_MAXIMUM (8)
+            0x35.toByte(), 0x00.toByte(), //   PHYSICAL_MINIMUM (0)
+            0x46.toByte(), 0x3b.toByte(), 0x01.toByte(), // PHYSICAL_MAXIMUM (315)
+            0x65.toByte(), 0x14.toByte(), //   UNIT (Eng Rot: Angular Pos)
+            0x75.toByte(), 0x04.toByte(), //   REPORT_SIZE (4)
+            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
+            0x81.toByte(), 0x42.toByte(), //   INPUT (Data,Var,Abs,Null)
+            0x75.toByte(), 0x04.toByte(), //   REPORT_SIZE (4) - Padding
+            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
+            0x81.toByte(), 0x03.toByte(), //   INPUT (Const,Var,Abs)
             // Thumbsticks (X, Y, Z, Rz)
             0x05.toByte(), 0x01.toByte(), //   USAGE_PAGE (Generic Desktop)
             0x09.toByte(), 0x30.toByte(), //   USAGE (X)
@@ -1299,9 +1350,19 @@ class BleGamepadServer(private val context: Context) {
     fun toTrigger(v: Float): Byte =
         (v.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255).toByte()
 
-    fun buildReportBytes(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float): ByteArray {
+    fun buildReportBytes(
+        buttons: Int,
+        lx: Float,
+        ly: Float,
+        rx: Float,
+        ry: Float,
+        lt: Float,
+        rt: Float,
+        dpadHat: Byte = 0
+    ): ByteArray {
         val state = GamepadState().apply {
             this.buttons = buttons
+            this.dpadHat = dpadHat
             this.leftStickX = toAxis(lx)
             this.leftStickY = toAxis(ly)
             this.rightStickX = toAxis(rx)
@@ -1312,12 +1373,16 @@ class BleGamepadServer(private val context: Context) {
         return state.buildReport()
     }
 
-    fun sendReport(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float): Boolean {
-        if (!_isConnected.value || _controllerState.value == ControllerState.OFF) {
-            lastSendSuccess = false
-            return false
-        }
-
+    fun sendReport(
+        buttons: Int,
+        lx: Float,
+        ly: Float,
+        rx: Float,
+        ry: Float,
+        lt: Float,
+        rt: Float,
+        dpadHat: Byte = 0
+    ): Boolean {
         currentButtons = buttons
         currentLx = lx
         currentLy = ly
@@ -1326,7 +1391,12 @@ class BleGamepadServer(private val context: Context) {
         currentLt = lt
         currentRt = rt
 
-        val report = buildReportBytes(buttons, lx, ly, rx, ry, lt, rt)
+        if (!_isConnected.value || _controllerState.value == ControllerState.OFF) {
+            lastSendSuccess = false
+            return false
+        }
+
+        val report = buildReportBytes(buttons, lx, ly, rx, ry, lt, rt, dpadHat)
         lastReportBytes = report
 
         val server = gattServer
