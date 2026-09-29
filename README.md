@@ -115,7 +115,7 @@ The controller sends standard 8-byte HID gamepad input reports:
 
 ## 🌐 Embedded Debug HTTP API (Port 8080)
 
-When running on local Wi-Fi, the app hosts an embedded REST API at `http://<PHONE_IP>:8080` for diagnostics, test automation, and synthetic input injection:
+When running on local Wi-Fi, the app hosts an embedded REST API at `http://<PHONE_IP>:8080` (or `localhost:8080` via `adb forward tcp:8080 tcp:8080`) for diagnostics, test automation, and synthetic input injection:
 
 | Method | Endpoint | Description | Example Request Payload |
 | :--- | :--- | :--- | :--- |
@@ -139,17 +139,64 @@ When running on local Wi-Fi, the app hosts an embedded REST API at `http://<PHON
 Verify that your Linux system recognizes the controller and receives input events:
 
 ```bash
-# 1. Check if the Linux kernel registered the joystick device node
-ls -l /dev/input/js*
-cat /proc/bus/input/devices | grep -A 8 -B 2 -i "gamepad\|fold\|xbox"
+# 1. Forward debug port via ADB (optional for easy curl access)
+adb forward tcp:8080 tcp:8080
 
-# 2. Monitor high-level joystick events
+# 2. Check if the Linux kernel registered the joystick device node
+ls -l /dev/input/js*
+cat /proc/bus/input/devices | grep -A 8 -B 2 -i "045e:02fd\|gamepad"
+
+# 3. Monitor high-level joystick events
 jstest /dev/input/js1
 
-# 3. Monitor raw evdev kernel events
+# 4. Monitor raw evdev kernel events
 evtest /dev/input/eventX
 
-# 4. Web Gamepad Tester
-# Open in Google Chrome / Chromium / Firefox:
+# 5. Web Gamepad Tester
+# Open in Google Chrome / Brave / Firefox:
 https://hardwaretester.com/gamepad
 ```
+
+---
+
+## 🔍 Troubleshooting: "Connected" on App but Inputs Not Recognized on Linux
+
+If the phone UI shows **Connected** (Green duck icon), but inputs do not appear on `https://hardwaretester.com/gamepad` or in `jstest`, check the following three common causes:
+
+### 1. Dual-Mode Trap: Classic Bluetooth (BR/EDR) vs. BLE HOGP Link
+- **The Issue**: Dual-mode Android devices (e.g. Galaxy Z Fold 5) present both Classic Bluetooth (BR/EDR) and Bluetooth Low Energy (BLE) transports. If your Linux host connects only to the phone's Classic Bluetooth profile, BlueZ binds it as an audio/media endpoint (`Gamepad - Fold 5 (AVRCP)` under `/proc/bus/input/devices`), but **not** as a joystick.
+- **Symptom**: `curl http://localhost:8080/status` reports `"controllerState": "CONNECTED"`, but `"lastSendSuccess": false`.
+- **Diagnosis**:
+  ```bash
+  # Check if an actual HID input node exists (Vendor 045e Product 02fd)
+  cat /proc/bus/input/devices | grep -E "045e|02fd|uhid"
+  ```
+  If you only see `(AVRCP)` and no `uhid/0005:045E:02FD` node, the BLE HOGP session is not connected.
+- **Resolution**:
+  - Connect specifically to the BLE HOGP advertisement:
+    ```bash
+    # Scan for LE devices
+    bluetoothctl --timeout 5 scan le
+    # Connect to the BLE advertisement address for the controller
+    bluetoothctl connect <BLE_DEVICE_MAC>
+    ```
+  - Or trigger an active reconnect from the controller to your Linux host:
+    ```bash
+    curl -X POST http://localhost:8080/guide_button -H "Content-Type: application/json" -d '{"action": "short_press"}'
+    ```
+  - Once HOGP completes the GATT handshake, BlueZ's `uhid` driver registers `/dev/input/jsX` and `/dev/input/eventX`.
+
+### 2. Auto-Pairing Accessibility Permissions Revoked by ADB
+- **The Issue**: Every time `com.example.btgamepad` is reinstalled or updated via `adb install`, Android automatically revokes its accessibility permissions. Without this service active, incoming Bluetooth pairing prompts on the phone remain unconfirmed and time out.
+- **Fix**: Re-grant accessibility permissions via ADB:
+  ```bash
+  adb shell settings put secure enabled_accessibility_services com.example.btgamepad/.AutoPairAccessibilityService
+  adb shell settings put secure accessibility_enabled 1
+  ```
+
+### 3. Browser Gamepad API Activation Requirement
+- **The Issue**: By HTML5 Gamepad specification, browsers (Google Chrome, Brave, Edge, Firefox) **will NOT expose any connected gamepad** to web pages (including `https://hardwaretester.com/gamepad`) or fire `gamepadconnected` until a physical button is pressed while the browser tab is focused and active.
+- **Fix**:
+  - Click on the `https://hardwaretester.com/gamepad` browser tab to focus the window.
+  - Press any button on the controller (or send a synthetic tap via `curl -X POST http://localhost:8080/button -d '{"button":"A","tapMs":100}' -H "Content-Type: application/json"`).
+  - The controller `Gamepad - Fold 5 (STANDARD GAMEPAD Vendor: 045e Product: 02fd)` will immediately appear on the tester with 17 buttons and 4 axes.
