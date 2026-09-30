@@ -38,7 +38,7 @@ enum class ControllerState {
 }
 
 object XboxButtons {
-    // Linux evdev & Chromium Standard Gamepad mapping for 045E:02FD:
+    // Linux evdev & Chromium Standard Gamepad mapping
     const val A          = 1 shl 0  // input.buttons[0]  (BTN_A / 304)       -> Standard Gamepad B0 (A)
     const val B          = 1 shl 1  // input.buttons[1]  (BTN_B / 305)       -> Standard Gamepad B1 (B)
     const val C          = 1 shl 2  // input.buttons[2]  (BTN_C / 306)
@@ -323,6 +323,11 @@ class BleGamepadServer(private val context: Context) {
 
     companion object {
         const val TAG = "BleGamepadServer"
+
+        // Device Information Service identity: Valve Steam Controller (VID 0x28DE, PID 0x11FF)
+        // PnP ID: source=USB(0x02), VID LE, PID LE, version 1.0.0 LE
+        val PNP_ID_BYTES = byteArrayOf(0x02, 0xDE.toByte(), 0x28, 0xFF.toByte(), 0x11, 0x00, 0x01)
+        const val MANUFACTURER_NAME = "Valve Software"
 
         // Standard Bluetooth SIG UUIDs
         val UUID_SERVICE_GAP: UUID      = UUID.fromString("00001800-0000-1000-8000-00805F9B34FB")
@@ -685,8 +690,8 @@ class BleGamepadServer(private val context: Context) {
             }
 
             val rawBytes = when (uuid) {
-                UUID_CHAR_PNP_ID -> byteArrayOf(0x02, 0x5E, 0x04, 0xFD.toByte(), 0x02, 0x00, 0x01)
-                UUID_CHAR_MFR_NAME -> "Microsoft".toByteArray()
+                UUID_CHAR_PNP_ID -> PNP_ID_BYTES
+                UUID_CHAR_MFR_NAME -> MANUFACTURER_NAME.toByteArray()
                 UUID_CHAR_BATTERY -> byteArrayOf(0x64) // 100%
                 UUID_CHAR_HID_INFO -> byteArrayOf(0x11, 0x01, 0x00, 0x02)
                 UUID_CHAR_REPORT_MAP -> GAMEPAD_REPORT_MAP
@@ -969,7 +974,7 @@ class BleGamepadServer(private val context: Context) {
 
         pendingServicesQueue.clear()
 
-        // 1. Device Information Service (PnP ID spoofing: VID 0x045E MSFT, PID 0x02FD Xbox Wireless)
+        // 1. Device Information Service (PnP ID: VID 0x28DE Valve, PID 0x11FF Steam Controller)
         val devInfoService = BluetoothGattService(UUID_SERVICE_DEV_INFO, BluetoothGattService.SERVICE_TYPE_PRIMARY)
 
         val pnpChar = BluetoothGattCharacteristic(
@@ -977,7 +982,7 @@ class BleGamepadServer(private val context: Context) {
             BluetoothGattCharacteristic.PROPERTY_READ,
             BluetoothGattCharacteristic.PERMISSION_READ
         ).apply {
-            value = byteArrayOf(0x02, 0x5E, 0x04, 0xFD.toByte(), 0x02, 0x00, 0x01)
+            value = PNP_ID_BYTES
         }
 
         val mfrChar = BluetoothGattCharacteristic(
@@ -985,7 +990,7 @@ class BleGamepadServer(private val context: Context) {
             BluetoothGattCharacteristic.PROPERTY_READ,
             BluetoothGattCharacteristic.PERMISSION_READ
         ).apply {
-            value = "Microsoft".toByteArray()
+            value = MANUFACTURER_NAME.toByteArray()
         }
 
         devInfoService.addCharacteristic(pnpChar)

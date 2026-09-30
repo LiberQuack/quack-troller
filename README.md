@@ -9,7 +9,7 @@ A low-latency, streamlined virtual **Bluetooth Low Energy Gamepad (BLE HOGP)** f
 ### Pure BLE HOGP (HID over GATT Profile, Service 0x1812)
 By focusing exclusively on **BLE HOGP**, Quack-Troller eliminates dual-mode L2CAP collisions, false disconnects, and transport race conditions:
 - **BLE HOGP (`BluetoothGattServer`, Service `0x1812`)**: Exposes HID Information (`0x2A4A`), Report Map (`0x2A4B`), Protocol Mode (`0x2A4E`), and Input Report characteristics (`0x2A4D`) with Client Characteristic Configuration Descriptors (CCCD `0x2902`) and Report Reference Descriptors (`0x2908`).
-- **Device Information Service (`0x180A`)**: Spoofs authentic Xbox Wireless Controller PnP ID (VID `0x045E`, PID `0x02FD`, v`0x0100`) and Manufacturer `"Microsoft"` for instant native driver binding.
+- **Device Information Service (`0x180A`)**: Reports Valve Steam Controller PnP ID (VID `0x28DE`, PID `0x11FF`, v`0x0100`) and Manufacturer `"Valve Software"` for instant native driver binding.
 - **Battery Service (`0x180F`)**: Exposes 100% battery level.
 - **Zero-Latency Notification Streaming**: Dispatches 8-byte HID reports directly to the connected host over BLE notifications.
 
@@ -133,7 +133,7 @@ adb forward tcp:8080 tcp:8080
 
 # 2. Check if the Linux kernel registered the joystick device node
 ls -l /dev/input/js*
-cat /proc/bus/input/devices | grep -A 8 -B 2 -i "045e:02fd\|gamepad"
+cat /proc/bus/input/devices | grep -A 8 -B 2 -i "28de:11ff\|gamepad"
 
 # 3. Monitor high-level joystick events
 jstest /dev/input/js1
@@ -157,10 +157,10 @@ If the phone UI shows **Connected** (Green duck icon), but inputs do not appear 
 - **Symptom**: `curl http://localhost:8080/status` reports `"controllerState": "CONNECTED"`, but `"lastSendSuccess": false`.
 - **Diagnosis**:
   ```bash
-  # Check if an actual HID input node exists (Vendor 045e Product 02fd)
-  cat /proc/bus/input/devices | grep -E "045e|02fd|uhid"
+  # Check if an actual HID input node exists (Vendor 28de Product 11ff)
+  cat /proc/bus/input/devices | grep -E "28de|11ff|uhid"
   ```
-  If you only see `(AVRCP)` and no `uhid/0005:045E:02FD` node, the BLE HOGP session is not connected.
+  If you only see `(AVRCP)` and no `uhid/0005:28DE:11FF` node, the BLE HOGP session is not connected.
 - **Resolution**:
   - Connect specifically to the BLE HOGP advertisement:
     ```bash
@@ -184,4 +184,4 @@ If the phone UI shows **Connected** (Green duck icon), but inputs do not appear 
 - **Fix**:
   - Click on the `https://hardwaretester.com/gamepad` browser tab to focus the window.
   - Press any button on the controller (or send a synthetic tap via `curl -X POST http://localhost:8080/button -d '{"button":"A","tapMs":100}' -H "Content-Type: application/json"`).
-  - The controller `Gamepad - Fold 5 (STANDARD GAMEPAD Vendor: 045e Product: 02fd)` will immediately appear on the tester with 17 buttons and 4 axes.
+  - The controller `Gamepad - Fold 5 (STANDARD GAMEPAD Vendor: 28de Product: 11ff)` will immediately appear on the tester with 17 buttons and 4 axes.
