@@ -19,7 +19,8 @@ By focusing exclusively on **BLE HOGP**, Quack-Troller eliminates dual-mode L2CA
   - The controller will not enter zombie reconnect loops.
 - **Pairing Mode Accepts All Connections**:
   - When in `PAIRING` mode (Guide long-press / sync), the controller accepts incoming connections in **all scenarios no matter what**.
-  - Auto-confirms incoming Bluetooth pairing requests (`ACTION_PAIRING_REQUEST`) and suppresses confirmation prompts using `AutoPairAccessibilityService`.
+  - Pairing uses **Numeric Comparison** (both Android and desktop hosts report `DisplayYesNo` IO capability, so the Bluetooth spec mandates it). The status label switches to **"Confirm pairing on phone and on <host>"** — accept the system dialog on both sides. There is no auto-confirm; Android only lets privileged system apps (`BLUETOOTH_PRIVILEGED`) auto-accept or change IO capability, so a stock phone cannot do Just Works here.
+  - **Host still remembers, phone forgot** (Guide long-press wipes bonds): no need to `bluetoothctl remove` on the host. When the host encrypts with its stale LTK the phone answers *Key Missing*; BlueZ then starts a fresh SMP pairing and the same confirm dialogs appear on both sides. Bonds are rewritten in place.
   - Handles characteristic and descriptor reads/writes gracefully without dropping bonds.
 
 ### Authentic Xbox Guide Button Interaction
@@ -42,8 +43,7 @@ By focusing exclusively on **BLE HOGP**, Quack-Troller eliminates dual-mode L2CA
 ## 🚀 Installation & Deployment
 
 > [!IMPORTANT]
-> 1. **Always specify `--user 0`**: When installing the APK via ADB, **always pass the argument `--user 0`**. On modern Samsung devices (like Galaxy Z Fold 5 running One UI 6+ / Android 14+), omitting `--user 0` can result in multi-user profile installation failures or missing system Bluetooth permissions.
-> 2. **Grant Accessibility Permissions Every Time App is Installed**: Every time the app is installed or updated via ADB, Android resets or disables accessibility service permissions. You **must grant accessibility permissions to `com.example.btgamepad/.AutoPairAccessibilityService`** via ADB immediately after installation so that incoming Bluetooth pairing prompts and dialogs are automatically confirmed hands-free.
+> **Always specify `--user 0`**: When installing the APK via ADB, **always pass the argument `--user 0`**. On modern Samsung devices (like Galaxy Z Fold 5 running One UI 6+ / Android 14+), omitting `--user 0` can result in multi-user profile installation failures or missing system Bluetooth permissions.
 
 ### Build and Install via ADB
 
@@ -57,18 +57,7 @@ adb -s <DEVICE_SERIAL_OR_IP> install --user 0 -r app/build/outputs/apk/debug/app
 # Example:
 adb -s RFCW712NTZV install --user 0 -r app/build/outputs/apk/debug/app-debug.apk
 
-# 3. Grant Accessibility Service Permissions (REQUIRED every time app is installed/reinstalled)
-adb -s <DEVICE_SERIAL_OR_IP> shell settings put secure enabled_accessibility_services com.example.btgamepad/.AutoPairAccessibilityService
-adb -s <DEVICE_SERIAL_OR_IP> shell settings put secure accessibility_enabled 1
-
-# Example:
-adb -s RFCW712NTZV shell settings put secure enabled_accessibility_services com.example.btgamepad/.AutoPairAccessibilityService
-adb -s RFCW712NTZV shell settings put secure accessibility_enabled 1
-
-# Optional on Android 13+ (if configuring accessibility via system UI):
-adb -s <DEVICE_SERIAL_OR_IP> shell appops set com.example.btgamepad ACCESS_RESTRICTED_SETTINGS allow
-
-# 4. Launch MainActivity
+# 3. Launch MainActivity
 adb -s <DEVICE_SERIAL_OR_IP> shell am start -n com.example.btgamepad/.MainActivity
 
 # Example:
@@ -186,13 +175,9 @@ If the phone UI shows **Connected** (Green duck icon), but inputs do not appear 
     ```
   - Once HOGP completes the GATT handshake, BlueZ's `uhid` driver registers `/dev/input/jsX` and `/dev/input/eventX`.
 
-### 2. Auto-Pairing Accessibility Permissions Revoked by ADB
-- **The Issue**: Every time `com.example.btgamepad` is reinstalled or updated via `adb install`, Android automatically revokes its accessibility permissions. Without this service active, incoming Bluetooth pairing prompts on the phone remain unconfirmed and time out.
-- **Fix**: Re-grant accessibility permissions via ADB:
-  ```bash
-  adb shell settings put secure enabled_accessibility_services com.example.btgamepad/.AutoPairAccessibilityService
-  adb shell settings put secure accessibility_enabled 1
-  ```
+### 2. Pairing Times Out After ~30s ("Pairing not confirmed by <host>")
+- **The Issue**: Pairing is Numeric Comparison. If either side does not accept its dialog within the SMP timeout (30s), Android drops the bond (`BOND_BONDING -> BOND_NONE`) and the app falls back to Pairing mode. On Linux, `bluetoothctl connect` from a non-interactive shell has **no agent** to answer the confirmation — BlueZ reports `br-connection-key-missing` and gives up silently.
+- **Fix**: Pair from the desktop Bluetooth applet (KDE/GNOME register an agent and show the confirm dialog), or in an interactive `bluetoothctl` session (`agent on`, `default-agent`, then `pair`/`connect` and answer `yes`). Accept the matching dialog on the phone too.
 
 ### 3. Browser Gamepad API Activation Requirement
 - **The Issue**: By HTML5 Gamepad specification, browsers (Google Chrome, Brave, Edge, Firefox) **will NOT expose any connected gamepad** to web pages (including `https://hardwaretester.com/gamepad`) or fire `gamepadconnected` until a physical button is pressed while the browser tab is focused and active.

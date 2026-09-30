@@ -14,6 +14,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import com.example.btgamepad.ble.state.BleState
+import com.example.btgamepad.ble.state.BleUiEvent
+import com.example.btgamepad.ui.DuckConnectionButton
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -107,7 +110,7 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         DebugLogManager.i("MainActivity", "onDestroy")
         httpServer.stop()
-        bleServer.stop()
+        bleServer.release()
     }
 
     private fun checkPermissions(): Boolean {
@@ -157,7 +160,7 @@ fun getDeviceIp(context: Context): String {
 @Composable
 fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
     val isConnected by bleServer.isConnected.collectAsState()
-    val controllerState by bleServer.controllerState.collectAsState()
+    val bleState by bleServer.bleState.collectAsState()
     val currentBtName by bleServer.currentBluetoothName.collectAsState()
     val lastConnectedName by bleServer.lastConnectedName.collectAsState()
 
@@ -232,27 +235,29 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                                 .size(8.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    when (controllerState) {
-                                        ControllerState.CONNECTED -> Color(0xFF00E676)
-                                        ControllerState.PAIRING -> Color(0xFFFFB300)
-                                        ControllerState.RECONNECTING -> Color(0xFF29B6F6)
-                                        ControllerState.OFF -> Color(0xFF757588)
+                                    when (bleState) {
+                                        is BleState.Connected -> Color(0xFF00E676)
+                                        is BleState.Pairing -> Color(0xFF00E5FF)
+                                        is BleState.PairingBonding -> Color(0xFFFFB300)
+                                        is BleState.Reconnecting -> Color(0xFF2979FF)
+                                        is BleState.Deactivated -> Color(0xFF757588)
                                     }
                                 )
                         )
                         Text(
-                            text = when (controllerState) {
-                                ControllerState.CONNECTED -> "Connected: ${bleServer.connectedDevice?.name ?: lastConnectedName.ifEmpty { "Host" }}"
-                                ControllerState.PAIRING -> "Pairing / Sync"
-                                ControllerState.RECONNECTING -> "Reconnecting..."
-                                ControllerState.OFF -> "Disconnected"
+                            text = when (val st = bleState) {
+                                is BleState.Connected -> "Connected: ${bleServer.connectedDevice?.name ?: lastConnectedName.ifEmpty { "Host" }}"
+                                is BleState.Pairing -> "Pairing / Sync"
+                                is BleState.PairingBonding -> "Bonding: ${st.address}..."
+                                is BleState.Reconnecting -> "Reconnecting (attempt ${st.attempt})..."
+                                is BleState.Deactivated -> "Disconnected"
                             },
                             color = Color.White,
                             fontSize = 12.sp,
                             fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
                         )
                     }
-                    if (controllerState != ControllerState.CONNECTED && lastConnectedName.isNotEmpty()) {
+                    if (bleState !is BleState.Connected && lastConnectedName.isNotEmpty()) {
                         Text(
                             text = "Last Connected: $lastConnectedName",
                             fontSize = 10.sp,
@@ -262,16 +267,17 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
                     }
                 }
 
-                // Center Quack Circle Icon (Xbox Guide Button with 8-bit Duck)
-                QuackGuideButton(
-                    controllerState = controllerState,
-                    onShortPress = {
-                        bleServer.onGuideShortPress()
+                // Center Duck Connection Button with dynamic animated LED ring
+                DuckConnectionButton(
+                    state = bleState,
+                    onUiEvent = { event ->
+                        if (event is BleUiEvent.LongClick) {
+                            Toast.makeText(context, "Cleared paired hosts • Pairing / Sync", Toast.LENGTH_SHORT).show()
+                        }
+                        bleServer.stateMachine.onUiEvent(event)
                     },
-                    onLongPress = {
-                        Toast.makeText(context, "Cleared paired hosts • Pairing / Sync", Toast.LENGTH_SHORT).show()
-                        bleServer.onGuideLongPress()
-                    }
+                    size = 54.dp,
+                    usePixelDuck = true
                 )
 
                 // Right Label: Read-only announced Bluetooth name
@@ -627,42 +633,22 @@ fun ConnectDeviceDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            try {
-                                val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
-                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                }
-                                context.startActivity(intent)
-                            } catch (e: Exception) {
-                                DebugLogManager.e("MainActivity", "Failed to launch Settings", e)
+                Button(
+                    onClick = {
+                        try {
+                            val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
                             }
-                        },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3949AB)),
-                        contentPadding = PaddingValues(vertical = 6.dp)
-                    ) {
-                        Text("Bluetooth Settings", fontSize = 11.sp)
-                    }
-
-                    Button(
-                        onClick = {
-                            try {
-                                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                }
-                                context.startActivity(intent)
-                            } catch (e: Exception) {
-                                DebugLogManager.e("MainActivity", "Failed to launch Accessibility Settings", e)
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
-                        contentPadding = PaddingValues(vertical = 6.dp)
-                    ) {
-                        Text("Auto-Pair Service", fontSize = 11.sp)
-                    }
+                            context.startActivity(intent)
+                        } catch (e: Exception) {
+                            DebugLogManager.e("MainActivity", "Failed to launch Settings", e)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3949AB)),
+                    contentPadding = PaddingValues(vertical = 6.dp)
+                ) {
+                    Text("Bluetooth Settings", fontSize = 11.sp)
                 }
             }
         }
@@ -677,88 +663,24 @@ fun QuackGuideButton(
     onLongPress: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val alpha = when (controllerState) {
-        ControllerState.CONNECTED -> 1.0f
-        ControllerState.OFF -> 0.35f
-        ControllerState.PAIRING -> {
-            androidx.compose.runtime.key(ControllerState.PAIRING) {
-                val infiniteTransition = rememberInfiniteTransition(label = "PairingFastFlash")
-                val animAlpha by infiniteTransition.animateFloat(
-                    initialValue = 0.1f,
-                    targetValue = 1.0f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 120, easing = LinearEasing),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "FastFlashAlpha"
-                )
-                animAlpha
+    val bleState = when (controllerState) {
+        ControllerState.OFF -> BleState.Deactivated
+        ControllerState.RECONNECTING -> BleState.Reconnecting("", 1)
+        ControllerState.PAIRING -> BleState.Pairing
+        ControllerState.CONNECTED -> BleState.Connected("")
+    }
+    DuckConnectionButton(
+        state = bleState,
+        onUiEvent = { event ->
+            when (event) {
+                is BleUiEvent.Click -> onShortPress()
+                is BleUiEvent.LongClick -> onLongPress()
             }
-        }
-        ControllerState.RECONNECTING -> {
-            androidx.compose.runtime.key(ControllerState.RECONNECTING) {
-                val infiniteTransition = rememberInfiniteTransition(label = "ReconnectingSlowPulse")
-                val animAlpha by infiniteTransition.animateFloat(
-                    initialValue = 0.2f,
-                    targetValue = 1.0f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 500, easing = LinearEasing),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "SlowPulseAlpha"
-                )
-                animAlpha
-            }
-        }
-    }
-
-    val borderWidth = when (controllerState) {
-        ControllerState.OFF -> 0.dp
-        ControllerState.CONNECTED -> 3.dp
-        ControllerState.PAIRING, ControllerState.RECONNECTING -> 2.dp
-    }
-
-    val ringColor = when (controllerState) {
-        ControllerState.CONNECTED -> Color(0xFF00E676)
-        ControllerState.PAIRING -> Color(0xFFFFD54F)
-        ControllerState.RECONNECTING -> Color(0xFF4FC3F7)
-        ControllerState.OFF -> Color.Transparent
-    }
-
-    val bgColor = when (controllerState) {
-        ControllerState.CONNECTED -> Color(0xFF143822)
-        ControllerState.PAIRING -> Color(0xFF38321B)
-        ControllerState.RECONNECTING -> Color(0xFF162D3D)
-        ControllerState.OFF -> Color(0xFF22222E)
-    }
-
-    Box(
-        modifier = modifier
-            .size(54.dp)
-            .clip(CircleShape)
-            .background(bgColor)
-            .then(
-                if (borderWidth > 0.dp && ringColor != Color.Transparent) {
-                    Modifier.border(
-                        width = borderWidth,
-                        color = ringColor.copy(alpha = alpha),
-                        shape = CircleShape
-                    )
-                } else Modifier
-            )
-            .pointerInput(controllerState) {
-                detectTapGestures(
-                    onTap = { onShortPress() },
-                    onLongPress = { onLongPress() }
-                )
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        PixelDuckIcon(
-            size = 32.dp,
-            modifier = Modifier.graphicsLayer(alpha = alpha)
-        )
-    }
+        },
+        modifier = modifier,
+        size = 54.dp,
+        usePixelDuck = true
+    )
 }
 
 // Directional Pad (D-Pad Up / Down / Left / Right)
