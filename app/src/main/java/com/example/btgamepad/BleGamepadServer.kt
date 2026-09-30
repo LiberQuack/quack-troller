@@ -1202,43 +1202,34 @@ class BleGamepadServer(private val context: Context) {
         _controllerState.value = ControllerState.OFF
         _connectionStatus.value = "Disconnected"
 
-        // 1. Immediately halt advertising so Linux doesn't auto-reconnect
+        // 1. Immediately halt advertising
         stopDiscovery()
         stopAdvertising()
 
         val dev = connectedDevice
 
-        // 2. Instruct GATT Server to cancel connection
+        // 2. Disconnect and close client loopback
+        try {
+            clientGatt?.disconnect()
+            clientGatt?.close()
+        } catch (_: Exception) {}
+        clientGatt = null
+
+        // 3. FORCE ACL DISCONNECT: Cancel connection AND close the GATT server instance.
+        // Calling close() removes all server registrations in Android's Bluetooth daemon,
+        // which forces the radio to send LL_TERMINATE_IND to Linux.
         if (dev != null) {
             try {
                 gattServer?.cancelConnection(dev)
             } catch (_: Exception) {}
         }
-
-        // 3. Initiate over-the-air disconnect via clientGatt without destroying it prematurely
-        val gattToDisconnect = clientGatt
-        if (gattToDisconnect != null) {
-            try {
-                gattToDisconnect.disconnect()
-
-                // Safety fallback: if onConnectionStateChange is delayed or dropped,
-                // force-close after 600ms to prevent resource leaks
-                CoroutineScope(Dispatchers.IO).launch {
-                    kotlinx.coroutines.delay(600)
-                    try {
-                        gattToDisconnect.close()
-                    } catch (_: Exception) {}
-                    if (clientGatt == gattToDisconnect) {
-                        clientGatt = null
-                    }
-                }
-            } catch (_: Exception) {
-                try {
-                    gattToDisconnect.close()
-                } catch (_: Exception) {}
-                clientGatt = null
-            }
-        }
+        try {
+            gattServer?.clearServices()
+            gattServer?.close()
+        } catch (_: Exception) {}
+        gattServer = null
+        inputReportChar = null
+        outputReportChar = null
 
         connectedDevice = null
         _isConnected.value = false
@@ -1529,24 +1520,14 @@ class BleGamepadServer(private val context: Context) {
         if (directTarget != null) {
             isPairingActive = false
             _controllerState.value = ControllerState.RECONNECTING
-            _connectionStatus.value = "Reconnecting..."
-            try {
-                val targetDevice = adapter?.getRemoteDevice(directTarget)
-                if (targetDevice != null) {
-                    DebugLogManager.i(TAG, "Directed reconnection targeting: $directTarget")
-                    scope.launch {
-                        connectToDevice(targetDevice)
-                    }
-                }
-            } catch (e: Exception) {
-                DebugLogManager.e(TAG, "Failed to getRemoteDevice for directed reconnection: $directTarget", e)
-            }
+            _connectionStatus.value = "Advertising for: $directTarget"
+            DebugLogManager.i(TAG, "Reconnection advertising active targeting host: $directTarget")
 
             stateTimeoutJob?.cancel()
             stateTimeoutJob = scope.launch {
-                delay(10_000L)
+                delay(15_000L)
                 if (stateMachine.currentState is BleState.Reconnecting && !_isConnected.value) {
-                    DebugLogManager.w(TAG, "Reconnection timeout (10s) to $directTarget")
+                    DebugLogManager.w(TAG, "Reconnection advertising timeout (15s) for $directTarget")
                     stateMachine.onSystemEvent(BleSystemEvent.ConnectionFailed("Reconnection timeout"))
                 }
             }
@@ -1760,22 +1741,11 @@ class BleGamepadServer(private val context: Context) {
 
     fun connectToDevice(targetDevice: BluetoothDevice): Boolean {
         stopDiscovery()
-        connectedDevice = targetDevice
         _controllerState.value = ControllerState.RECONNECTING
-        _connectionStatus.value = "Connecting: ${targetDevice.name ?: targetDevice.address}"
-
+        _connectionStatus.value = "Advertising for: ${targetDevice.name ?: targetDevice.address}"
 
         ensureGattServer {
-            startAdvertising()
-            val gatt = gattServer
-            if (gatt != null) {
-                try {
-                    DebugLogManager.i(TAG, "Initiating BLE GATT connection to: ${targetDevice.name ?: targetDevice.address}")
-                    gatt.connect(targetDevice, false)
-                } catch (e: Exception) {
-                    DebugLogManager.e(TAG, "gattServer.connect failed", e)
-                }
-            }
+            startAdvertising(directTarget = targetDevice.address)
         }
         return true
     }
