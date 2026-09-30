@@ -103,7 +103,7 @@ class BleConnectionStateMachineTest {
     }
 
     @Test
-    fun `second consecutive failure forgets device and falls back to Pairing`() {
+    fun `second consecutive failure preserves bond and falls back to Pairing`() {
         val targetMac = "CC:F8:26:F3:81:0F"
         actions.storedDevice = targetMac
         stateMachine.onUiEvent(BleUiEvent.Click)
@@ -113,6 +113,22 @@ class BleConnectionStateMachineTest {
         // Attempt 2 fails
         stateMachine.onSystemEvent(BleSystemEvent.ConnectionFailed("Attempt 2 Failed"))
 
+        assertEquals(BleState.Pairing, stateMachine.currentState)
+        assertTrue(actions.isOpenPairingActive)
+        assertEquals(targetMac, actions.storedDevice)
+        assertTrue(actions.unbondedDevices.isEmpty())
+    }
+
+    @Test
+    fun `auth error during reconnection forgets device, removes bond, and falls back to Pairing on second failure`() {
+        val targetMac = "CC:F8:26:F3:81:0F"
+        actions.storedDevice = targetMac
+        stateMachine.onUiEvent(BleUiEvent.Click)
+
+        stateMachine.onSystemEvent(BleSystemEvent.AuthenticationError(targetMac))
+        assertEquals(BleState.Reconnecting(targetMac, attempt = 2), stateMachine.currentState)
+
+        stateMachine.onSystemEvent(BleSystemEvent.AuthenticationError(targetMac))
         assertEquals(BleState.Pairing, stateMachine.currentState)
         assertTrue(actions.isOpenPairingActive)
         assertNull(actions.storedDevice)

@@ -126,6 +126,7 @@ class DebugHttpServer(
             path == "/scan" && method == "POST" -> handleScan(body)
             path == "/discovered" && method == "GET" -> handleDiscovered()
             path == "/advertise" && method == "POST" -> handleAdvertise(body)
+            path == "/refresh_sdp" && method == "POST" -> handleRefreshSdp()
             else -> {
                 JSONObject().apply {
                     put("error", "Not Found")
@@ -153,6 +154,17 @@ class DebugHttpServer(
                 put("POST /clear_logs", "Clear in-memory log buffer")
             })
         }.toString(2)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleRefreshSdp(): String {
+        val dev = bleServer.getBondedDevices().firstOrNull() ?: bleServer.connectedDevice
+        val res = if (dev != null) {
+            val r = dev.fetchUuidsWithSdp()
+            bleServer.disconnectAudioProfiles(dev)
+            "fetchUuidsWithSdp: $r, disconnectAudioProfiles called"
+        } else "no device"
+        return org.json.JSONObject().apply { put("result", res) }.toString()
     }
 
     @SuppressLint("MissingPermission")

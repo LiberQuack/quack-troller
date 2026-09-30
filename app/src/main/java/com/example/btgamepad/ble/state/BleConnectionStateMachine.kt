@@ -70,15 +70,22 @@ class BleConnectionStateMachine(
     }
 
     private fun handleAuthError(address: String) {
-        when (currentState) {
+        when (val state = currentState) {
             is BleState.Pairing, is BleState.PairingBonding -> {
                 // Host sent stale keys and failed. Purge ghost bond and keep pairing alive.
                 actions.removeHostBond(address)
                 enterPairing()
             }
             is BleState.Reconnecting -> {
-                // Reconnect failed due to key mismatch on the saved device.
-                handleFailure()
+                consecutiveFailures++
+                if (consecutiveFailures >= 2) {
+                    actions.removeHostBond(address)
+                    actions.clearLastDevice()
+                    enterPairing()
+                } else {
+                    transitionTo(BleState.Reconnecting(state.targetAddress, attempt = 2))
+                    actions.startDirectedReconnection(state.targetAddress)
+                }
             }
             else -> Unit
         }
@@ -89,8 +96,7 @@ class BleConnectionStateMachine(
             is BleState.Reconnecting -> {
                 consecutiveFailures++
                 if (consecutiveFailures >= 2) {
-                    actions.removeHostBond(state.targetAddress)
-                    actions.clearLastDevice()
+                    // Generic connection failure / timeout: keep bond intact, switch to open pairing
                     enterPairing()
                 } else {
                     transitionTo(BleState.Reconnecting(state.targetAddress, attempt = 2))
