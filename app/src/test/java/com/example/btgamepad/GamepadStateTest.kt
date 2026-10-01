@@ -26,13 +26,11 @@ class GamepadStateTest {
         assertEquals(0x00.toByte(), report[8])
         assertEquals(0x00.toByte(), report[9])
         assertEquals(0x00.toByte(), report[10])
-
-        // Buttons at 0
         assertEquals(0x00.toByte(), report[11])
         assertEquals(0x00.toByte(), report[12])
-        assertEquals(0x00.toByte(), report[13])
 
-        // Telemetry
+        // Buttons at 0
+        assertEquals(0x00.toByte(), report[13])
         assertEquals(0x00.toByte(), report[14])
         assertEquals(0x00.toByte(), report[15])
     }
@@ -77,11 +75,17 @@ class GamepadStateTest {
         // Byte 8: LT lower 8 bits -> 0xFF
         assertEquals(0xFF.toByte(), report[8])
 
-        // Byte 9: LT upper 2 bits (0x03) | RT lower 6 bits (0x3F << 2 = 0xFC) -> 0xFF
-        assertEquals(0xFF.toByte(), report[9])
+        // Byte 9: LT upper 2 bits (0x03) + 6 padding bits -> 0x03
+        assertEquals(0x03.toByte(), report[9])
 
-        // Byte 10: RT upper 4 bits (0x0F) | Hat (1 << 4 = 0x10) -> 0x1F
-        assertEquals(0x1F.toByte(), report[10])
+        // Byte 10: RT lower 8 bits -> 0xFF
+        assertEquals(0xFF.toByte(), report[10])
+
+        // Byte 11: RT upper 2 bits (0x03) + 6 padding bits -> 0x03
+        assertEquals(0x03.toByte(), report[11])
+
+        // Byte 12: Hat Switch (1 = North/Up) + 4 padding bits -> 0x01
+        assertEquals(0x01.toByte(), report[12])
     }
 
     @Test
@@ -102,16 +106,51 @@ class GamepadStateTest {
         }
         val report = state.buildReport()
 
-        // Bank 1: A(bit 0), B(bit 1), X(bit 3), Y(bit 4), LB(bit 6), RB(bit 7)
+        // Byte 13: Button 1 to 8: A(bit 0), B(bit 1), gap(2), X(bit 3), Y(bit 4), gap(5), LB(bit 6), RB(bit 7)
         // 1 | 2 | 8 | 16 | 64 | 128 = 219 (0xDB)
-        assertEquals(0xDB.toByte(), report[11])
+        assertEquals(0xDB.toByte(), report[13])
 
-        // Bank 2: View(bit 2), Menu(bit 3), Guide(bit 4), LSB(bit 5), RSB(bit 6)
+        // Byte 14: Button 9 to 15: gap(0), gap(1), View(bit 2), Menu(bit 3), Guide(bit 4), LSB(bit 5), RSB(bit 6)
         // 4 | 8 | 16 | 32 | 64 = 124 (0x7C)
-        assertEquals(0x7C.toByte(), report[12])
+        assertEquals(0x7C.toByte(), report[14])
 
-        // Bank 3: Share(bit 0) -> 1
-        assertEquals(0x01.toByte(), report[13])
+        // Byte 15: Consumer Button: Share(bit 0) -> 1 (0x01)
+        assertEquals(0x01.toByte(), report[15])
+    }
+
+    @Test
+    fun testIndividualButtons() {
+        // Individual test for X (bit 3 = 0x08) and Y (bit 4 = 0x10) matching Android CTS / xpadneo
+        val stateX = GamepadState().apply { buttons = BleGamepadServer.BTN_X }
+        assertEquals(0x08.toByte(), stateX.buildReport()[13])
+
+        val stateY = GamepadState().apply { buttons = BleGamepadServer.BTN_Y }
+        assertEquals(0x10.toByte(), stateY.buildReport()[13])
+
+        val stateLB = GamepadState().apply { buttons = BleGamepadServer.BTN_LB }
+        assertEquals(0x40.toByte(), stateLB.buildReport()[13])
+
+        val stateRB = GamepadState().apply { buttons = BleGamepadServer.BTN_RB }
+        assertEquals(0x80.toByte(), stateRB.buildReport()[13])
+
+        // Test View (bit 2 = 0x04), Menu (bit 3 = 0x08), Guide (bit 4 = 0x10), L3 (bit 5 = 0x20), R3 (bit 6 = 0x40)
+        val stateView = GamepadState().apply { buttons = BleGamepadServer.BTN_VIEW }
+        assertEquals(0x04.toByte(), stateView.buildReport()[14])
+
+        val stateMenu = GamepadState().apply { buttons = BleGamepadServer.BTN_MENU }
+        assertEquals(0x08.toByte(), stateMenu.buildReport()[14])
+
+        val stateGuide = GamepadState().apply { buttons = BleGamepadServer.BTN_GUIDE }
+        assertEquals(0x10.toByte(), stateGuide.buildReport()[14])
+
+        val stateLSB = GamepadState().apply { buttons = BleGamepadServer.BTN_LSB }
+        assertEquals(0x20.toByte(), stateLSB.buildReport()[14])
+
+        val stateRSB = GamepadState().apply { buttons = BleGamepadServer.BTN_RSB }
+        assertEquals(0x40.toByte(), stateRSB.buildReport()[14])
+
+        val stateShare = GamepadState().apply { buttons = BleGamepadServer.BTN_SHARE }
+        assertEquals(0x01.toByte(), stateShare.buildReport()[15])
     }
 
     @Test

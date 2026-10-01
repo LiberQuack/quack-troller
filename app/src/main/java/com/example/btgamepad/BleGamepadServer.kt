@@ -41,23 +41,28 @@ enum class ControllerState {
 }
 
 object XboxButtons {
-    // Linux evdev & Chromium Standard Gamepad mapping
-    const val A          = 1 shl 0  // input.buttons[0]  (BTN_A / 304)       -> Standard Gamepad B0 (A)
-    const val B          = 1 shl 1  // input.buttons[1]  (BTN_B / 305)       -> Standard Gamepad B1 (B)
-    const val C          = 1 shl 2  // input.buttons[2]  (BTN_C / 306)
-    const val X          = 1 shl 3  // input.buttons[3]  (BTN_X / 307)       -> Standard Gamepad B2 (X)
-    const val Y          = 1 shl 4  // input.buttons[4]  (BTN_Y / 308)       -> Standard Gamepad B3 (Y)
-    const val Z          = 1 shl 5  // input.buttons[5]  (BTN_Z / 309)
-    const val LB         = 1 shl 6  // input.buttons[6]  (BTN_TL / 310)      -> Standard Gamepad B4 (LB)
-    const val RB         = 1 shl 7  // input.buttons[7]  (BTN_TR / 311)      -> Standard Gamepad B5 (RB)
-    const val LT_DIGITAL = 1 shl 8  // input.buttons[8]  (BTN_TL2 / 312)
-    const val RT_DIGITAL = 1 shl 9  // input.buttons[9]  (BTN_TR2 / 313)
-    const val VIEW       = 1 shl 10 // input.buttons[10] (BTN_SELECT / 314)  -> Standard Gamepad B8 (View)
-    const val MENU       = 1 shl 11 // input.buttons[11] (BTN_START / 315)   -> Standard Gamepad B9 (Menu)
-    const val GUIDE      = 1 shl 12 // input.buttons[12] (BTN_MODE / 316)    -> Standard Gamepad B16 (Xbox)
-    const val LSB        = 1 shl 13 // input.buttons[13] (BTN_THUMBL / 317)  -> Standard Gamepad B10 (L3)
-    const val RSB        = 1 shl 14 // input.buttons[14] (BTN_THUMBR / 318)  -> Standard Gamepad B11 (R3)
-    const val SHARE      = 1 shl 15 // input.buttons[15] (BTN_EXTRA / 319)   -> Standard Gamepad B17 (Share)
+    // Official Xbox Series X (PID 0x0B13) BLE Report Bitmask
+    // Byte 13 (Report byte 14): Button 1 to 8 (A, B, [gap], X, Y, [gap], LB, RB)
+    const val A          = 1 shl 0  // Button 1 (bit 0 = 0x01)
+    const val B          = 1 shl 1  // Button 2 (bit 1 = 0x02)
+    const val C          = 1 shl 2  // Button 3 (bit 2 = 0x04) - DirectInput gap
+    const val X          = 1 shl 3  // Button 4 (bit 3 = 0x08)
+    const val Y          = 1 shl 4  // Button 5 (bit 4 = 0x10)
+    const val Z          = 1 shl 5  // Button 6 (bit 5 = 0x20) - DirectInput gap
+    const val LB         = 1 shl 6  // Button 7 (bit 6 = 0x40)
+    const val RB         = 1 shl 7  // Button 8 (bit 7 = 0x80)
+
+    // Byte 14 (Report byte 15): Button 9 to 15 (bit 7 is 1-bit padding)
+    const val LT_DIGITAL = 1 shl 8  // Button 9 (bit 0 = 0x01) - DirectInput gap
+    const val RT_DIGITAL = 1 shl 9  // Button 10 (bit 1 = 0x02) - DirectInput gap
+    const val VIEW       = 1 shl 10 // Button 11 (bit 2 = 0x04) (Select / Back)
+    const val MENU       = 1 shl 11 // Button 12 (bit 3 = 0x08) (Start)
+    const val GUIDE      = 1 shl 12 // Button 13 (bit 4 = 0x10) (Xbox Logo / Mode)
+    const val LSB        = 1 shl 13 // Button 14 (bit 5 = 0x20) (Left Stick Click / L3)
+    const val RSB        = 1 shl 14 // Button 15 (bit 6 = 0x40) (Right Stick Click / R3)
+
+    // Byte 15 (Report byte 16): Consumer Control (0x00B2)
+    const val SHARE      = 1 shl 15 // Usage 0x00B2 (Record / Share)
 
     // Virtual D-Pad flags for internal Hat switch calculation
     const val DPAD_UP    = 1 shl 16
@@ -99,55 +104,64 @@ class GamepadState {
         report[6] = (ry and 0xFF).toByte()
         report[7] = ((ry shr 8) and 0xFF).toByte()
 
-        // Byte 8: LT Lower 8 bits (of 10-bit Left Brake, 0..1023)
+        // Bytes 8-9: Left Trigger / Brake (10-bit LE: 0..1023) + 6 padding bits
         val lt = leftTrigger.coerceIn(0, 1023)
-        val rt = rightTrigger.coerceIn(0, 1023)
         report[8] = (lt and 0xFF).toByte()
+        report[9] = ((lt shr 8) and 0x03).toByte()
 
-        // Byte 9: Packed LT/RT boundary: Bits 0-1: LT Upper (8-9); Bits 2-7: RT Lower (0-5)
-        val ltUpper = (lt shr 8) and 0x03
-        val rtLower = (rt and 0x3F) shl 2
-        report[9] = (ltUpper or rtLower).toByte()
+        // Bytes 10-11: Right Trigger / Accelerator (10-bit LE: 0..1023) + 6 padding bits
+        val rt = rightTrigger.coerceIn(0, 1023)
+        report[10] = (rt and 0xFF).toByte()
+        report[11] = ((rt shr 8) and 0x03).toByte()
 
-        // Byte 10: RT Upper & D-Pad: Bits 0-3: RT Upper (6-9); Bits 4-7: Hat Switch
-        val rtUpper = (rt shr 6) and 0x0F
+        // Byte 12: Hat Switch / D-Pad (4-bit: 1..8, 0=neutral) + 4 padding bits
         val hat = if (dpadHat != 0.toByte()) {
             dpadHat.toInt() and 0x0F
         } else {
             calculateHat(buttons).toInt() and 0x0F
         }
-        report[10] = (rtUpper or (hat shl 4)).toByte()
+        report[12] = (hat and 0x0F).toByte()
 
-        // Byte 11: Buttons Bank 1:
-        // Bit 0: A, Bit 1: B, Bit 2: gap(0), Bit 3: X, Bit 4: Y, Bit 5: gap(0), Bit 6: LB, Bit 7: RB
-        var bank1 = 0
-        if ((buttons and BleGamepadServer.BTN_A) != 0) bank1 = bank1 or (1 shl 0)
-        if ((buttons and BleGamepadServer.BTN_B) != 0) bank1 = bank1 or (1 shl 1)
-        if ((buttons and BleGamepadServer.BTN_X) != 0) bank1 = bank1 or (1 shl 3)
-        if ((buttons and BleGamepadServer.BTN_Y) != 0) bank1 = bank1 or (1 shl 4)
-        if ((buttons and BleGamepadServer.BTN_LB) != 0) bank1 = bank1 or (1 shl 6)
-        if ((buttons and BleGamepadServer.BTN_RB) != 0) bank1 = bank1 or (1 shl 7)
-        report[11] = bank1.toByte()
+        // Byte 13: Button 1 to 8 (A, B, [gap], X, Y, [gap], LB, RB)
+        // Bit 0: Button 1 (A = 0x01)
+        // Bit 1: Button 2 (B = 0x02)
+        // Bit 2: Button 3 (gap = 0)
+        // Bit 3: Button 4 (X = 0x08)
+        // Bit 4: Button 5 (Y = 0x10)
+        // Bit 5: Button 6 (gap = 0)
+        // Bit 6: Button 7 (LB = 0x40)
+        // Bit 7: Button 8 (RB = 0x80)
+        var b13 = 0
+        if ((buttons and BleGamepadServer.BTN_A) != 0)  b13 = b13 or (1 shl 0)
+        if ((buttons and BleGamepadServer.BTN_B) != 0)  b13 = b13 or (1 shl 1)
+        if ((buttons and BleGamepadServer.BTN_X) != 0)  b13 = b13 or (1 shl 3)
+        if ((buttons and BleGamepadServer.BTN_Y) != 0)  b13 = b13 or (1 shl 4)
+        if ((buttons and BleGamepadServer.BTN_LB) != 0) b13 = b13 or (1 shl 6)
+        if ((buttons and BleGamepadServer.BTN_RB) != 0) b13 = b13 or (1 shl 7)
+        report[13] = b13.toByte()
 
-        // Byte 12: Buttons Bank 2:
-        // Bits 0-1: (0), Bit 2: Select/View, Bit 3: Start/Menu, Bit 4: Guide, Bit 5: LSB (L3), Bit 6: RSB (R3), Bit 7: (0)
-        var bank2 = 0
-        if ((buttons and BleGamepadServer.BTN_VIEW) != 0) bank2 = bank2 or (1 shl 2)
-        if ((buttons and BleGamepadServer.BTN_MENU) != 0) bank2 = bank2 or (1 shl 3)
-        if ((buttons and BleGamepadServer.BTN_GUIDE) != 0) bank2 = bank2 or (1 shl 4)
-        if ((buttons and BleGamepadServer.BTN_LSB) != 0) bank2 = bank2 or (1 shl 5)
-        if ((buttons and BleGamepadServer.BTN_RSB) != 0) bank2 = bank2 or (1 shl 6)
-        report[12] = bank2.toByte()
+        // Byte 14: Button 9 to 15 + 1 padding bit
+        // Bit 0: Button 9 (gap = 0)
+        // Bit 1: Button 10 (gap = 0)
+        // Bit 2: Button 11 (View = 0x04)
+        // Bit 3: Button 12 (Menu = 0x08)
+        // Bit 4: Button 13 (Guide = 0x10)
+        // Bit 5: Button 14 (LSB = 0x20)
+        // Bit 6: Button 15 (RSB = 0x40)
+        // Bit 7: padding (0)
+        var b14 = 0
+        if ((buttons and BleGamepadServer.BTN_VIEW) != 0)  b14 = b14 or (1 shl 2)
+        if ((buttons and BleGamepadServer.BTN_MENU) != 0)  b14 = b14 or (1 shl 3)
+        if ((buttons and BleGamepadServer.BTN_GUIDE) != 0) b14 = b14 or (1 shl 4)
+        if ((buttons and BleGamepadServer.BTN_LSB) != 0)   b14 = b14 or (1 shl 5)
+        if ((buttons and BleGamepadServer.BTN_RSB) != 0)   b14 = b14 or (1 shl 6)
+        report[14] = (b14 and 0x7F).toByte()
 
-        // Byte 13: Buttons Bank 3:
-        // Bit 0: Share, Bits 1-7: (0)
-        var bank3 = 0
-        if ((buttons and BleGamepadServer.BTN_SHARE) != 0) bank3 = bank3 or (1 shl 0)
-        report[13] = bank3.toByte()
-
-        // Bytes 14-15: System Telemetry (reserved padding)
-        report[14] = 0x00
-        report[15] = 0x00
+        // Byte 15: Consumer Button (Usage 0x00B2 - Record / Share) + 7 padding bits
+        // Bit 0: Share (0x01)
+        var b15 = 0
+        if ((buttons and BleGamepadServer.BTN_SHARE) != 0) b15 = b15 or (1 shl 0)
+        report[15] = (b15 and 0x01).toByte()
 
         return report
     }
@@ -474,195 +488,44 @@ class BleGamepadServer(private val context: Context) {
         // Authentic 283-byte Xbox Wireless Controller (Model 1914) BLE HID Report Map
         // Defines Report ID 1 (16 bytes input payload) and Report ID 3 (8 bytes haptic feedback output)
         val XBOX_REPORT_MAP = byteArrayOf(
-            0x05.toByte(), 0x01.toByte(), // USAGE_PAGE (Generic Desktop)
-            0x09.toByte(), 0x05.toByte(), // USAGE (Game Pad)
-            0xa1.toByte(), 0x01.toByte(), // COLLECTION (Application)
-            0x85.toByte(), 0x01.toByte(), //   REPORT_ID (1)
-
-            // Left Stick (X, Y) - 16-bit unsigned (0..65535, center 32768)
-            0x09.toByte(), 0x01.toByte(), //   USAGE (Pointer)
-            0xa1.toByte(), 0x00.toByte(), //   COLLECTION (Physical)
-            0x09.toByte(), 0x30.toByte(), //     USAGE (X)
-            0x09.toByte(), 0x31.toByte(), //     USAGE (Y)
-            0x15.toByte(), 0x00.toByte(), //     LOGICAL_MINIMUM (0)
-            0x27.toByte(), 0xff.toByte(), 0xff.toByte(), 0x00.toByte(), 0x00.toByte(), // LOGICAL_MAXIMUM (65535)
-            0x95.toByte(), 0x02.toByte(), //     REPORT_COUNT (2)
-            0x75.toByte(), 0x10.toByte(), //     REPORT_SIZE (16)
-            0x81.toByte(), 0x02.toByte(), //     INPUT (Data,Var,Abs)
-            0xc0.toByte(),                 //   END_COLLECTION
-
-            // Right Stick (Rx, Ry) - 16-bit unsigned (0..65535, center 32768)
-            0x09.toByte(), 0x01.toByte(), //   USAGE (Pointer)
-            0xa1.toByte(), 0x00.toByte(), //   COLLECTION (Physical)
-            0x09.toByte(), 0x33.toByte(), //     USAGE (Rx)
-            0x09.toByte(), 0x34.toByte(), //     USAGE (Ry)
-            0x15.toByte(), 0x00.toByte(), //     LOGICAL_MINIMUM (0)
-            0x27.toByte(), 0xff.toByte(), 0xff.toByte(), 0x00.toByte(), 0x00.toByte(), // LOGICAL_MAXIMUM (65535)
-            0x95.toByte(), 0x02.toByte(), //     REPORT_COUNT (2)
-            0x75.toByte(), 0x10.toByte(), //     REPORT_SIZE (16)
-            0x81.toByte(), 0x02.toByte(), //     INPUT (Data,Var,Abs)
-            0xc0.toByte(),                 //   END_COLLECTION
-
-            // Left Trigger (Brake / Z) - 10-bit (0..1023)
-            0x05.toByte(), 0x01.toByte(), //   USAGE_PAGE (Generic Desktop)
-            0x09.toByte(), 0x32.toByte(), //   USAGE (Z)
-            0x15.toByte(), 0x00.toByte(), //   LOGICAL_MINIMUM (0)
-            0x26.toByte(), 0xff.toByte(), 0x03.toByte(), // LOGICAL_MAXIMUM (1023)
-            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
-            0x75.toByte(), 0x0a.toByte(), //   REPORT_SIZE (10)
-            0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
-
-            // Right Trigger (Accelerator / Rz) - 10-bit (0..1023)
-            0x09.toByte(), 0x35.toByte(), //   USAGE (Rz)
-            0x15.toByte(), 0x00.toByte(), //   LOGICAL_MINIMUM (0)
-            0x26.toByte(), 0xff.toByte(), 0x03.toByte(), // LOGICAL_MAXIMUM (1023)
-            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
-            0x75.toByte(), 0x0a.toByte(), //   REPORT_SIZE (10)
-            0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
-
-            // Hat Switch (D-Pad) - 4-bit (1..8, 0=neutral)
-            0x09.toByte(), 0x39.toByte(), //   USAGE (Hat switch)
-            0x15.toByte(), 0x01.toByte(), //   LOGICAL_MINIMUM (1)
-            0x25.toByte(), 0x08.toByte(), //   LOGICAL_MAXIMUM (8)
-            0x35.toByte(), 0x00.toByte(), //   PHYSICAL_MINIMUM (0)
-            0x46.toByte(), 0x3b.toByte(), 0x01.toByte(), // PHYSICAL_MAXIMUM (315)
-            0x66.toByte(), 0x14.toByte(), 0x00.toByte(), // UNIT (Eng Rot: Degree)
-            0x75.toByte(), 0x04.toByte(), //   REPORT_SIZE (4)
-            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
-            0x81.toByte(), 0x42.toByte(), //   INPUT (Data,Var,Abs,Null)
-
-            // Buttons Bank 1 (Byte 11):
-            // Bit 0: A (Button 1), Bit 1: B (Button 2)
-            0x05.toByte(), 0x09.toByte(), //   USAGE_PAGE (Button)
-            0x19.toByte(), 0x01.toByte(), //   USAGE_MINIMUM (1)
-            0x29.toByte(), 0x02.toByte(), //   USAGE_MAXIMUM (2)
-            0x15.toByte(), 0x00.toByte(), //   LOGICAL_MINIMUM (0)
-            0x25.toByte(), 0x01.toByte(), //   LOGICAL_MAXIMUM (1)
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x02.toByte(), //   REPORT_COUNT (2)
-            0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
-            // Bit 2: gap
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
-            0x81.toByte(), 0x03.toByte(), //   INPUT (Const,Var,Abs)
-            // Bit 3: X (Button 4), Bit 4: Y (Button 5)
-            0x19.toByte(), 0x04.toByte(), //   USAGE_MINIMUM (4)
-            0x29.toByte(), 0x05.toByte(), //   USAGE_MAXIMUM (5)
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x02.toByte(), //   REPORT_COUNT (2)
-            0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
-            // Bit 5: gap
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
-            0x81.toByte(), 0x03.toByte(), //   INPUT (Const,Var,Abs)
-            // Bit 6: LB (Button 7), Bit 7: RB (Button 8)
-            0x19.toByte(), 0x07.toByte(), //   USAGE_MINIMUM (7)
-            0x29.toByte(), 0x08.toByte(), //   USAGE_MAXIMUM (8)
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x02.toByte(), //   REPORT_COUNT (2)
-            0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
-
-            // Buttons Bank 2 (Byte 12):
-            // Bits 0, 1: gap
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x02.toByte(), //   REPORT_COUNT (2)
-            0x81.toByte(), 0x03.toByte(), //   INPUT (Const,Var,Abs)
-            // Bit 2: Select/View (Button 10), Bit 3: Start/Menu (Button 11)
-            0x19.toByte(), 0x0a.toByte(), //   USAGE_MINIMUM (10)
-            0x29.toByte(), 0x0b.toByte(), //   USAGE_MAXIMUM (11)
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x02.toByte(), //   REPORT_COUNT (2)
-            0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
-            // Bit 4: Guide (AC Home)
-            0x05.toByte(), 0x0c.toByte(), //   USAGE_PAGE (Consumer)
-            0x0a.toByte(), 0x24.toByte(), 0x02.toByte(), // USAGE (AC Home)
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
-            0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
-            // Bit 5: LSB (Button 14), Bit 6: RSB (Button 15)
-            0x05.toByte(), 0x09.toByte(), //   USAGE_PAGE (Button)
-            0x19.toByte(), 0x0e.toByte(), //   USAGE_MINIMUM (14)
-            0x29.toByte(), 0x0f.toByte(), //   USAGE_MAXIMUM (15)
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x02.toByte(), //   REPORT_COUNT (2)
-            0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
-            // Bit 7: gap
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
-            0x81.toByte(), 0x03.toByte(), //   INPUT (Const,Var,Abs)
-
-            // Buttons Bank 3 (Byte 13):
-            // Bit 0: Share (Record)
-            0x05.toByte(), 0x0c.toByte(), //   USAGE_PAGE (Consumer)
-            0x0a.toByte(), 0xb2.toByte(), 0x00.toByte(), // USAGE (Record)
-            0x75.toByte(), 0x01.toByte(), //   REPORT_SIZE (1)
-            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
-            0x81.toByte(), 0x02.toByte(), //   INPUT (Data,Var,Abs)
-            // Bits 1-7: gap
-            0x75.toByte(), 0x07.toByte(), //   REPORT_SIZE (7)
-            0x95.toByte(), 0x01.toByte(), //   REPORT_COUNT (1)
-            0x81.toByte(), 0x03.toByte(), //   INPUT (Const,Var,Abs)
-
-            // Bytes 14-15: System Telemetry / Padding (16 bits)
-            0x05.toByte(), 0x01.toByte(), //   USAGE_PAGE (Generic Desktop)
-            0x75.toByte(), 0x08.toByte(), //   REPORT_SIZE (8)
-            0x95.toByte(), 0x02.toByte(), //   REPORT_COUNT (2)
-            0x81.toByte(), 0x03.toByte(), //   INPUT (Const,Var,Abs)
-
-            // Output Report (Report ID 3 - Haptic Feedback / Force Feedback)
-            0x05.toByte(), 0x0f.toByte(), //   USAGE_PAGE (Physical Interface)
-            0x09.toByte(), 0x21.toByte(), //   USAGE (Set Effect Report)
-            0x85.toByte(), 0x03.toByte(), //   REPORT_ID (3)
-            0xa1.toByte(), 0x02.toByte(), //   COLLECTION (Logical)
-            // Actuators Mask (4 bits) + 4 bits padding -> Byte 0
-            0x09.toByte(), 0x97.toByte(), //     USAGE (DC Enable Actuators)
-            0x15.toByte(), 0x00.toByte(), //     LOGICAL_MINIMUM (0)
-            0x25.toByte(), 0x01.toByte(), //     LOGICAL_MAXIMUM (1)
-            0x75.toByte(), 0x04.toByte(), //     REPORT_SIZE (4)
-            0x95.toByte(), 0x01.toByte(), //     REPORT_COUNT (1)
-            0x91.toByte(), 0x02.toByte(), //     OUTPUT (Data,Var,Abs)
-            0x75.toByte(), 0x04.toByte(), //     REPORT_SIZE (4)
-            0x95.toByte(), 0x01.toByte(), //     REPORT_COUNT (1)
-            0x91.toByte(), 0x03.toByte(), //     OUTPUT (Const,Var,Abs)
-            // Magnitudes: 4 motors (LT, RT, Left Grip, Right Grip) -> Bytes 1..4
-            0x09.toByte(), 0x70.toByte(), //     USAGE (Magnitude)
-            0x15.toByte(), 0x00.toByte(), //     LOGICAL_MINIMUM (0)
-            0x25.toByte(), 0x64.toByte(), //     LOGICAL_MAXIMUM (100)
-            0x75.toByte(), 0x08.toByte(), //     REPORT_SIZE (8)
-            0x95.toByte(), 0x04.toByte(), //     REPORT_COUNT (4)
-            0x91.toByte(), 0x02.toByte(), //     OUTPUT (Data,Var,Abs)
-            // Duration: 10ms units -> Byte 5
-            0x09.toByte(), 0x50.toByte(), //     USAGE (Duration)
-            0x66.toByte(), 0x01.toByte(), 0x10.toByte(), // UNIT (Seconds)
-            0x55.toByte(), 0x0e.toByte(), //     UNIT_EXPONENT (-2)
-            0x15.toByte(), 0x00.toByte(), //     LOGICAL_MINIMUM (0)
-            0x26.toByte(), 0xff.toByte(), 0x00.toByte(), // LOGICAL_MAXIMUM (255)
-            0x75.toByte(), 0x08.toByte(), //     REPORT_SIZE (8)
-            0x95.toByte(), 0x01.toByte(), //     REPORT_COUNT (1)
-            0x91.toByte(), 0x02.toByte(), //     OUTPUT (Data,Var,Abs)
-            // Start Delay / Off Duration: 10ms units -> Byte 6
-            0x09.toByte(), 0xa7.toByte(), //     USAGE (Start Delay)
-            0x15.toByte(), 0x00.toByte(), //     LOGICAL_MINIMUM (0)
-            0x26.toByte(), 0xff.toByte(), 0x00.toByte(), // LOGICAL_MAXIMUM (255)
-            0x75.toByte(), 0x08.toByte(), //     REPORT_SIZE (8)
-            0x95.toByte(), 0x01.toByte(), //     REPORT_COUNT (1)
-            0x91.toByte(), 0x02.toByte(), //     OUTPUT (Data,Var,Abs)
-            // Loop Count -> Byte 7
-            0x65.toByte(), 0x00.toByte(), //     UNIT (None)
-            0x55.toByte(), 0x00.toByte(), //     UNIT_EXPONENT (0)
-            0x09.toByte(), 0x7c.toByte(), //     USAGE (Loop Count)
-            0x15.toByte(), 0x00.toByte(), //     LOGICAL_MINIMUM (0)
-            0x26.toByte(), 0xff.toByte(), 0x00.toByte(), // LOGICAL_MAXIMUM (255)
-            0x75.toByte(), 0x08.toByte(), //     REPORT_SIZE (8)
-            0x95.toByte(), 0x01.toByte(), //     REPORT_COUNT (1)
-            0x91.toByte(), 0x02.toByte(), //     OUTPUT (Data,Var,Abs)
-            0xc0.toByte(),                 //   END_COLLECTION
-            0xc0.toByte()                  // END_COLLECTION
+            0x05.toByte(), 0x01.toByte(), 0x09.toByte(), 0x05.toByte(), 0xa1.toByte(), 0x01.toByte(), 0x85.toByte(), 0x01.toByte(),
+            0x09.toByte(), 0x01.toByte(), 0xa1.toByte(), 0x00.toByte(), 0x09.toByte(), 0x30.toByte(), 0x09.toByte(), 0x31.toByte(),
+            0x15.toByte(), 0x00.toByte(), 0x27.toByte(), 0xff.toByte(), 0xff.toByte(), 0x00.toByte(), 0x00.toByte(), 0x95.toByte(),
+            0x02.toByte(), 0x75.toByte(), 0x10.toByte(), 0x81.toByte(), 0x02.toByte(), 0xc0.toByte(), 0x09.toByte(), 0x01.toByte(),
+            0xa1.toByte(), 0x00.toByte(), 0x09.toByte(), 0x32.toByte(), 0x09.toByte(), 0x35.toByte(), 0x15.toByte(), 0x00.toByte(),
+            0x27.toByte(), 0xff.toByte(), 0xff.toByte(), 0x00.toByte(), 0x00.toByte(), 0x95.toByte(), 0x02.toByte(), 0x75.toByte(),
+            0x10.toByte(), 0x81.toByte(), 0x02.toByte(), 0xc0.toByte(), 0x05.toByte(), 0x02.toByte(), 0x09.toByte(), 0xc5.toByte(),
+            0x15.toByte(), 0x00.toByte(), 0x26.toByte(), 0xff.toByte(), 0x03.toByte(), 0x95.toByte(), 0x01.toByte(), 0x75.toByte(),
+            0x0a.toByte(), 0x81.toByte(), 0x02.toByte(), 0x15.toByte(), 0x00.toByte(), 0x25.toByte(), 0x00.toByte(), 0x75.toByte(),
+            0x06.toByte(), 0x95.toByte(), 0x01.toByte(), 0x81.toByte(), 0x03.toByte(), 0x05.toByte(), 0x02.toByte(), 0x09.toByte(),
+            0xc4.toByte(), 0x15.toByte(), 0x00.toByte(), 0x26.toByte(), 0xff.toByte(), 0x03.toByte(), 0x95.toByte(), 0x01.toByte(),
+            0x75.toByte(), 0x0a.toByte(), 0x81.toByte(), 0x02.toByte(), 0x15.toByte(), 0x00.toByte(), 0x25.toByte(), 0x00.toByte(),
+            0x75.toByte(), 0x06.toByte(), 0x95.toByte(), 0x01.toByte(), 0x81.toByte(), 0x03.toByte(), 0x05.toByte(), 0x01.toByte(),
+            0x09.toByte(), 0x39.toByte(), 0x15.toByte(), 0x01.toByte(), 0x25.toByte(), 0x08.toByte(), 0x35.toByte(), 0x00.toByte(),
+            0x46.toByte(), 0x3b.toByte(), 0x01.toByte(), 0x66.toByte(), 0x14.toByte(), 0x00.toByte(), 0x75.toByte(), 0x04.toByte(),
+            0x95.toByte(), 0x01.toByte(), 0x81.toByte(), 0x42.toByte(), 0x75.toByte(), 0x04.toByte(), 0x95.toByte(), 0x01.toByte(),
+            0x15.toByte(), 0x00.toByte(), 0x25.toByte(), 0x00.toByte(), 0x35.toByte(), 0x00.toByte(), 0x45.toByte(), 0x00.toByte(),
+            0x65.toByte(), 0x00.toByte(), 0x81.toByte(), 0x03.toByte(), 0x05.toByte(), 0x09.toByte(), 0x19.toByte(), 0x01.toByte(),
+            0x29.toByte(), 0x0f.toByte(), 0x15.toByte(), 0x00.toByte(), 0x25.toByte(), 0x01.toByte(), 0x75.toByte(), 0x01.toByte(),
+            0x95.toByte(), 0x0f.toByte(), 0x81.toByte(), 0x02.toByte(), 0x15.toByte(), 0x00.toByte(), 0x25.toByte(), 0x00.toByte(),
+            0x75.toByte(), 0x01.toByte(), 0x95.toByte(), 0x01.toByte(), 0x81.toByte(), 0x03.toByte(), 0x05.toByte(), 0x0c.toByte(),
+            0x0a.toByte(), 0xb2.toByte(), 0x00.toByte(), 0x15.toByte(), 0x00.toByte(), 0x25.toByte(), 0x01.toByte(), 0x95.toByte(),
+            0x01.toByte(), 0x75.toByte(), 0x01.toByte(), 0x81.toByte(), 0x02.toByte(), 0x15.toByte(), 0x00.toByte(), 0x25.toByte(),
+            0x00.toByte(), 0x75.toByte(), 0x07.toByte(), 0x95.toByte(), 0x01.toByte(), 0x81.toByte(), 0x03.toByte(), 0x05.toByte(),
+            0x0f.toByte(), 0x09.toByte(), 0x21.toByte(), 0x85.toByte(), 0x03.toByte(), 0xa1.toByte(), 0x02.toByte(), 0x09.toByte(),
+            0x97.toByte(), 0x15.toByte(), 0x00.toByte(), 0x25.toByte(), 0x01.toByte(), 0x75.toByte(), 0x04.toByte(), 0x95.toByte(),
+            0x01.toByte(), 0x91.toByte(), 0x02.toByte(), 0x15.toByte(), 0x00.toByte(), 0x25.toByte(), 0x00.toByte(), 0x75.toByte(),
+            0x04.toByte(), 0x95.toByte(), 0x01.toByte(), 0x91.toByte(), 0x03.toByte(), 0x09.toByte(), 0x70.toByte(), 0x15.toByte(),
+            0x00.toByte(), 0x25.toByte(), 0x64.toByte(), 0x75.toByte(), 0x08.toByte(), 0x95.toByte(), 0x04.toByte(), 0x91.toByte(),
+            0x02.toByte(), 0x09.toByte(), 0x50.toByte(), 0x66.toByte(), 0x01.toByte(), 0x10.toByte(), 0x55.toByte(), 0x0e.toByte(),
+            0x15.toByte(), 0x00.toByte(), 0x26.toByte(), 0xff.toByte(), 0x00.toByte(), 0x75.toByte(), 0x08.toByte(), 0x95.toByte(),
+            0x01.toByte(), 0x91.toByte(), 0x02.toByte(), 0x09.toByte(), 0xa7.toByte(), 0x15.toByte(), 0x00.toByte(), 0x26.toByte(),
+            0xff.toByte(), 0x00.toByte(), 0x75.toByte(), 0x08.toByte(), 0x95.toByte(), 0x01.toByte(), 0x91.toByte(), 0x02.toByte(),
+            0x65.toByte(), 0x00.toByte(), 0x55.toByte(), 0x00.toByte(), 0x09.toByte(), 0x7c.toByte(), 0x15.toByte(), 0x00.toByte(),
+            0x26.toByte(), 0xff.toByte(), 0x00.toByte(), 0x75.toByte(), 0x08.toByte(), 0x95.toByte(), 0x01.toByte(), 0x91.toByte(),
+            0x02.toByte(), 0xc0.toByte(), 0xc0.toByte()
         )
 
-        val GAMEPAD_REPORT_MAP = XBOX_REPORT_MAP
-
-        // Xbox Wireless Controller Buttons Bitmask Mapping
         const val BTN_A          = XboxButtons.A
         const val BTN_B          = XboxButtons.B
         const val BTN_X          = XboxButtons.X
