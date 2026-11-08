@@ -10,23 +10,15 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import com.example.btgamepad.ble.state.BleState
-import com.example.btgamepad.ble.state.BleUiEvent
-import com.example.btgamepad.ui.DuckConnectionButton
-import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import kotlinx.coroutines.launch
-import kotlin.math.hypot
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -34,31 +26,42 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
-import android.widget.Toast
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
+import com.example.btgamepad.ble.state.BleState
+import com.example.btgamepad.ble.state.BleUiEvent
+import com.example.btgamepad.ui.AppMode
+import com.example.btgamepad.ui.DuckConnectionButton
+import com.example.btgamepad.ui.ModeToggleSwitch
+import com.example.btgamepad.ui.OverlayDashboard
 import kotlinx.coroutines.delay
-import kotlin.math.roundToInt
-import kotlin.math.sqrt
+import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var bleServer: BleGamepadServer
     private lateinit var httpServer: DebugHttpServer
+
+    private val SHIZUKU_PERMISSION_CODE = 5001
+
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == SHIZUKU_PERMISSION_CODE) {
+            DebugLogManager.i("MainActivity", "Shizuku permission result: $grantResult")
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,15 +70,20 @@ class MainActivity : ComponentActivity() {
         httpServer = DebugHttpServer(8080, bleServer)
         httpServer.start()
 
+        try {
+            Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+        } catch (_: Exception) {}
+
         setContent {
             var hasPermissions by remember { mutableStateOf(checkPermissions()) }
+            var appMode by rememberSaveable { mutableStateOf(AppMode.BLUETOOTH) }
 
             val permissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
             ) { perms ->
                 hasPermissions = perms.values.all { it }
                 DebugLogManager.i("MainActivity", "Permissions result: $perms, granted=$hasPermissions")
-                if (hasPermissions) bleServer.start()
+                if (hasPermissions && appMode == AppMode.BLUETOOTH) bleServer.start()
             }
 
             LaunchedEffect(Unit) {
@@ -89,17 +97,39 @@ class MainActivity : ComponentActivity() {
             }
 
             Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF16161D)) {
-                if (hasPermissions) {
-                    GamepadScreen(bleServer, this@MainActivity)
-                } else {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("Bluetooth permissions required.", color = Color.White)
-                            Spacer(modifier = Modifier.height(16.dp))
-                            Button(onClick = { permissionLauncher.launch(getRequiredPermissions()) }) {
-                                Text("Grant Permissions")
+                when (appMode) {
+                    AppMode.BLUETOOTH -> {
+                        if (hasPermissions) {
+                            GamepadScreen(
+                                bleServer = bleServer,
+                                context = this@MainActivity,
+                                currentMode = appMode,
+                                onModeChange = { appMode = it }
+                            )
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    ModeToggleSwitch(
+                                        currentMode = appMode,
+                                        onModeChange = { appMode = it }
+                                    )
+                                    Spacer(modifier = Modifier.height(20.dp))
+                                    Text("Bluetooth permissions required for Gamepad HID mode.", color = Color.White)
+                                    Spacer(modifier = Modifier.height(16.dp))
+                                    Button(onClick = { permissionLauncher.launch(getRequiredPermissions()) }) {
+                                        Text("Grant Permissions")
+                                    }
+                                }
                             }
                         }
+                    }
+                    AppMode.OVERLAY -> {
+                        OverlayDashboard(
+                            context = this@MainActivity,
+                            currentMode = appMode,
+                            onModeChange = { appMode = it },
+                            onRequestShizuku = { requestShizukuPermission() }
+                        )
                     }
                 }
             }
@@ -109,8 +139,27 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         DebugLogManager.i("MainActivity", "onDestroy")
+        try {
+            Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        } catch (_: Exception) {}
         httpServer.stop()
         bleServer.release()
+    }
+
+    private fun requestShizukuPermission() {
+        try {
+            if (Shizuku.pingBinder()) {
+                if (Shizuku.getVersion() < 11) {
+                    Toast.makeText(this, "Shizuku v11+ required", Toast.LENGTH_SHORT).show()
+                } else {
+                    Shizuku.requestPermission(SHIZUKU_PERMISSION_CODE)
+                }
+            } else {
+                Toast.makeText(this, "Shizuku service is not running. Please start Shizuku first.", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            DebugLogManager.e("MainActivity", "Failed to request Shizuku permission", e)
+        }
     }
 
     private fun checkPermissions(): Boolean {
@@ -158,7 +207,12 @@ fun getDeviceIp(context: Context): String {
 
 @SuppressLint("MissingPermission")
 @Composable
-fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
+fun GamepadScreen(
+    bleServer: BleGamepadServer,
+    context: Context,
+    currentMode: AppMode,
+    onModeChange: (AppMode) -> Unit
+) {
     val isConnected by bleServer.isConnected.collectAsState()
     val bleState by bleServer.bleState.collectAsState()
     val currentBtName by bleServer.currentBluetoothName.collectAsState()
@@ -171,7 +225,6 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
     var rightStick by remember { mutableStateOf(Offset.Zero) }
     var ltValue by remember { mutableFloatStateOf(0f) }
     var rtValue by remember { mutableFloatStateOf(0f) }
-
 
     // Stream report updates whenever inputs change
     LaunchedEffect(buttons, leftStick, rightStick, ltValue, rtValue) {
@@ -210,11 +263,19 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp)) {
-        // Top status and Bluetooth connection action bar: [Label - Duck - Label] grouped together in center, Advanced button on corner
+        // Top status and Bluetooth connection action bar:
+        // Left: Mode Switcher (Bluetooth / Overlay)
+        // Center: [Status Label] - [Duck Guide Button] - [BT Name Label]
+        // Right: [Disconnect] [Advanced]
         Box(
             modifier = Modifier.fillMaxWidth(),
             contentAlignment = Alignment.Center
         ) {
+            // Mode Switcher on Left
+            Box(modifier = Modifier.align(Alignment.CenterStart)) {
+                ModeToggleSwitch(currentMode = currentMode, onModeChange = onModeChange)
+            }
+
             // Group of 3 centered together: [Status Label] - [Duck Guide Button] - [BT Name Label]
             Row(
                 modifier = Modifier.align(Alignment.Center),
@@ -352,7 +413,7 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
             ) {
                 ShoulderTouchpad(
                     side = ShoulderSide.LEFT,
-                    width = 262.5.dp, // 1.25x ABXY width
+                    width = 262.5.dp,
                     height = 75.dp,
                     onBumperChange = { updateButton(BleGamepadServer.BTN_LB, it) },
                     onTriggerChange = { pressed, value ->
@@ -388,7 +449,7 @@ fun GamepadScreen(bleServer: BleGamepadServer, context: Context) {
             ) {
                 ShoulderTouchpad(
                     side = ShoulderSide.RIGHT,
-                    width = 262.5.dp, // 1.25x ABXY width
+                    width = 262.5.dp,
                     height = 75.dp,
                     onBumperChange = { updateButton(BleGamepadServer.BTN_RB, it) },
                     onTriggerChange = { pressed, value ->
@@ -743,110 +804,6 @@ fun DPadArrow(symbol: String, modifier: Modifier = Modifier, onStateChange: (Boo
         contentAlignment = Alignment.Center
     ) {
         Text(symbol, color = if (isPressed) Color.White else Color(0xFFB0B0C0), fontSize = 16.sp)
-    }
-}
-
-// Analog Thumbstick with L3/R3 click support, radial deadzone & circle clamping (1.5x scaled)
-@Composable
-fun Thumbstick(
-    label: String,
-    modifier: Modifier = Modifier,
-    size: androidx.compose.ui.unit.Dp = 204.dp,
-    onValueChange: (Float, Float) -> Unit,
-    onL3Change: (Boolean) -> Unit = {}
-) {
-    val coroutineScope = rememberCoroutineScope()
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val sizePx = with(density) { size.toPx() }
-    val defaultCenter = Offset(sizePx / 2f, sizePx / 2f)
-    val nubSize = size * (84f / 204f) // Proportional 84dp for 204dp outer size (1.5x of 56dp)
-    val nubSizePx = with(density) { nubSize.toPx() }
-    val maxRadius = (sizePx - nubSizePx) / 2f
-    val deadzonePercent = 0.10f
-    val deadzonePx = maxRadius * deadzonePercent
-
-    var offset by remember { mutableStateOf(Offset.Zero) }
-    var isClicked by remember { mutableStateOf(false) }
-
-    Box(
-        modifier = modifier
-            .size(size)
-            .clip(CircleShape)
-            .background(Color(0xFF22222E))
-            .border(3.dp, Color(0xFF333344), CircleShape)
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val touchDownTime = System.currentTimeMillis()
-                    var hasDragged = false
-
-                    fun updateThumbPosition(currentPos: Offset) {
-                        val delta = currentPos - defaultCenter
-                        val distance = hypot(delta.x, delta.y)
-                        if (distance > 10f) {
-                            hasDragged = true
-                        }
-
-                        val clampedDist = distance.coerceAtMost(maxRadius)
-                        offset = if (distance > 0f) {
-                            Offset((delta.x / distance) * clampedDist, (delta.y / distance) * clampedDist)
-                        } else {
-                            Offset.Zero
-                        }
-
-                        if (distance < deadzonePx) {
-                            onValueChange(0f, 0f)
-                        } else {
-                            val normX = (delta.x / distance) * (clampedDist / maxRadius)
-                            val normY = (delta.y / distance) * (clampedDist / maxRadius)
-                            onValueChange(normX, normY)
-                        }
-                    }
-
-                    updateThumbPosition(down.position)
-
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!pointer.pressed) break
-
-                        updateThumbPosition(pointer.position)
-                    }
-
-                    val duration = System.currentTimeMillis() - touchDownTime
-                    if (!hasDragged && duration < 250) {
-                        // Quick tap on stick = L3/R3 click!
-                        coroutineScope.launch {
-                            isClicked = true
-                            onL3Change(true)
-                            delay(120)
-                            isClicked = false
-                            onL3Change(false)
-                        }
-                    }
-
-                    offset = Offset.Zero
-                    onValueChange(0f, 0f)
-                }
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Box(
-            modifier = Modifier
-                .offset { IntOffset(offset.x.roundToInt(), offset.y.roundToInt()) }
-                .size(nubSize)
-                .clip(CircleShape)
-                .background(if (isClicked) Color(0xFF1E88E5) else Color(0xFF3949AB))
-                .border(3.dp, Color(0xFF5C6BC0), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                label,
-                color = Color.White,
-                fontSize = 18.sp,
-                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
-            )
-        }
     }
 }
 

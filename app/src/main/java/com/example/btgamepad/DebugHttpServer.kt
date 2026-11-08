@@ -1,5 +1,7 @@
 package com.example.btgamepad
 
+import com.example.btgamepad.overlay.GamepadOverlayService
+
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import kotlinx.coroutines.CoroutineScope
@@ -262,11 +264,51 @@ class DebugHttpServer(
             val ry = json.optDouble("ry", bleServer.currentRy.toDouble()).toFloat()
             val lt = json.optDouble("lt", bleServer.currentLt.toDouble()).toFloat()
             val rt = json.optDouble("rt", bleServer.currentRt.toDouble()).toFloat()
-
+            val tapMs = json.optLong("tapMs", 0L)
             val dpadHat = json.optInt("dpadHat", 0).toByte()
-            val success = bleServer.sendReport(buttons, lx, ly, rx, ry, lt, rt, dpadHat)
+
+            val overlay = GamepadOverlayService.instance
+
+            if (tapMs > 0) {
+                scope.launch {
+                    val lxI = (lx * 32767).toInt()
+                    val lyI = (ly * 32767).toInt()
+                    val rxI = (rx * 32767).toInt()
+                    val ryI = (ry * 32767).toInt()
+                    val ltI = (lt * 1023).toInt()
+                    val rtI = (rt * 1023).toInt()
+                    overlay?.injectReport(buttons, lxI, lyI, rxI, ryI, ltI, rtI)
+                    bleServer.sendReport(buttons, lx, ly, rx, ry, lt, rt, dpadHat)
+                    delay(tapMs)
+                    overlay?.injectReport(0, 0, 0, 0, 0, 0, 0)
+                    bleServer.sendReport(0, 0f, 0f, 0f, 0f, 0f, 0f, 0)
+                }
+                return JSONObject().apply {
+                    put("success", true)
+                    put("action", "tap")
+                    put("buttonsHex", "0x" + Integer.toHexString(buttons))
+                    put("tapMs", tapMs)
+                    put("uinputActive", overlay != null)
+                }.toString()
+            }
+
+            var uinputDispatched = false
+            if (overlay != null) {
+                val lxI = (lx * 32767).toInt()
+                val lyI = (ly * 32767).toInt()
+                val rxI = (rx * 32767).toInt()
+                val ryI = (ry * 32767).toInt()
+                val ltI = (lt * 1023).toInt()
+                val rtI = (rt * 1023).toInt()
+                overlay.injectReport(buttons, lxI, lyI, rxI, ryI, ltI, rtI)
+                uinputDispatched = true
+            }
+
+            val bleSuccess = bleServer.sendReport(buttons, lx, ly, rx, ry, lt, rt, dpadHat)
             JSONObject().apply {
-                put("success", success)
+                put("success", uinputDispatched || bleSuccess)
+                put("uinputDispatched", uinputDispatched)
+                put("bleSuccess", bleSuccess)
                 put("buttonsHex", "0x" + Integer.toHexString(buttons))
                 put("lx", lx)
                 put("ly", ly)
@@ -311,11 +353,14 @@ class DebugHttpServer(
             val tapMs = json.optLong("tapMs", 0L)
             val pressed = json.optBoolean("pressed", true)
 
+            val overlay = GamepadOverlayService.instance
+
             if (tapMs > 0) {
                 scope.launch {
                     val pressedButtons = bleServer.currentButtons or mask
                     val lt = if (btnName == "LT" || btnName == "L2") 1.0f else bleServer.currentLt
                     val rt = if (btnName == "RT" || btnName == "R2") 1.0f else bleServer.currentRt
+                    overlay?.injectReport(pressedButtons)
                     bleServer.sendReport(
                         pressedButtons,
                         bleServer.currentLx,
@@ -329,6 +374,7 @@ class DebugHttpServer(
                     val releasedButtons = bleServer.currentButtons and mask.inv()
                     val ltRel = if (btnName == "LT" || btnName == "L2") 0.0f else bleServer.currentLt
                     val rtRel = if (btnName == "RT" || btnName == "R2") 0.0f else bleServer.currentRt
+                    overlay?.injectReport(releasedButtons)
                     bleServer.sendReport(
                         releasedButtons,
                         bleServer.currentLx,
@@ -344,6 +390,7 @@ class DebugHttpServer(
                     put("action", "tap")
                     put("button", btnName)
                     put("tapMs", tapMs)
+                    put("uinputActive", overlay != null)
                 }.toString()
             }
 
@@ -355,7 +402,13 @@ class DebugHttpServer(
             val lt = if (btnName == "LT" || btnName == "L2") (if (pressed) 1.0f else 0.0f) else bleServer.currentLt
             val rt = if (btnName == "RT" || btnName == "R2") (if (pressed) 1.0f else 0.0f) else bleServer.currentRt
 
-            val success = bleServer.sendReport(
+            var uinputDispatched = false
+            if (overlay != null) {
+                overlay.injectReport(newButtons)
+                uinputDispatched = true
+            }
+
+            val bleSuccess = bleServer.sendReport(
                 newButtons,
                 bleServer.currentLx,
                 bleServer.currentLy,
@@ -366,7 +419,9 @@ class DebugHttpServer(
             )
 
             JSONObject().apply {
-                put("success", success)
+                put("success", uinputDispatched || bleSuccess)
+                put("uinputDispatched", uinputDispatched)
+                put("bleSuccess", bleSuccess)
                 put("button", btnName)
                 put("pressed", pressed)
                 put("buttonsHex", "0x" + Integer.toHexString(newButtons))
