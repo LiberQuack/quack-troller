@@ -182,4 +182,15 @@ class BleConnectionStateMachineTest {
         assertEquals(BleState.Deactivated, stateMachine.currentState)
         assertTrue(actions.isRadioStopped)
     }
+
+    @Test
+    fun `adapter turning off while Pairing deactivates and stops radio`() {
+        actions.storedDevice = null
+        stateMachine.onUiEvent(BleUiEvent.Click) // Now Pairing
+
+        stateMachine.onSystemEvent(BleSystemEvent.AdapterOff)
+
+        assertEquals(BleState.Deactivated, stateMachine.currentState)
+        assertTrue(actions.isRadioStopped)
+    }
 }

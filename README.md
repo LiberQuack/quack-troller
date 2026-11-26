@@ -66,6 +66,47 @@ adb -s RFCW712NTZV shell am start -n com.example.btgamepad/.MainActivity
 
 ---
 
+## 🖥️ Desktop Web & Gamepad Server (`quack-troller-server`)
+
+Serve the Quack-Troller gamepad directly from your desktop! Any web client (mobile phone, tablet, or secondary PC browser) on your local Wi-Fi can open the web link, render the identical gamepad UI, and stream inputs with sub-millisecond latency directly into a Linux `/dev/uinput` virtual controller recognized by Steam, emulators, and games.
+
+### ✨ Highlights
+- **Blazing-Fast Rust Daemon**: Single standalone binary (~4 MB) built with `tokio` and `axum` with zero external runtime dependencies.
+- **Embedded Web Assets**: Static HTML5/CSS/JS assets are compiled directly into the binary with optional directory live-reloading.
+- **Exact Behavior & Visual Consistency**: Accurately mirrors the Android Jetpack Compose app:
+  - 8-bit retro pixel duck icon with dynamic status-driven glowing LED ring.
+  - Multi-touch analog thumbsticks with 10% radial deadzone, circle clamping, and L3/R3 clicks (<250ms tap).
+  - Directional touchpad with angular partitioning, alternating gray quadrant styling, rotated dashed dividers, and finger trails.
+  - Action touchpad (ABXY) with quadrant markers, halos, and color coding.
+  - Dual-zone shoulder touchpads (LB/LT and RB/RT) with slide triggers.
+- **Smart Network Adapter Selection**: Queries the kernel routing table to automatically select the reachable LAN/Wi-Fi adapter, ignoring Docker bridges (`docker0`, `br-*`), loopback, or VM interfaces (`virbr0`).
+- **QR Code Quick Connect**:
+  - **Desktop GUI Window**: When a display (`$WAYLAND_DISPLAY` or `$DISPLAY`) is detected, opens a clean desktop GUI with the QR code, plain text URL, "Copy Link" button, and live network adapter switcher.
+  - **Terminal / Headless Mode**: When running over SSH or without a display (or with `--terminal-only`), renders a crisp Unicode QR code directly inside the terminal.
+- **Direct Linux `/dev/uinput` Controller**: Registers as `/dev/input/jsX` and `/dev/input/eventX` (Valve Steam Controller VID `0x28DE`, PID `0x11FF`).
+- **Mobile Friendly**: Includes Screen Wake Lock API and Fullscreen mode.
+
+### 🚀 Running the Desktop Server
+
+```bash
+# 1. Build release binary
+cd desktop-server
+cargo build --release
+
+# 2. Run the server (auto-detects display, network adapter, and binds to port 8080)
+./target/release/quack-troller-server --port 8080
+
+# Optional flags:
+# Force terminal-only QR code (headless / SSH):
+./target/release/quack-troller-server --terminal-only
+
+# Manually specify network interface or IP:
+./target/release/quack-troller-server --interface wlan0
+./target/release/quack-troller-server --ip 192.168.1.216
+```
+
+---
+
 ## 🎮 HID Report Descriptor & Button Mapping
 
 The controller sends standard 8-byte HID gamepad input reports:

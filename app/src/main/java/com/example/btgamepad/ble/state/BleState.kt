@@ -18,6 +18,7 @@ sealed interface BleSystemEvent {
     data class ConnectionFailed(val reason: String) : BleSystemEvent
     data class Bonding(val address: String) : BleSystemEvent
     data class AuthenticationError(val address: String) : BleSystemEvent
+    data object AdapterOff : BleSystemEvent
 }
 
 interface BlePlatformActions {

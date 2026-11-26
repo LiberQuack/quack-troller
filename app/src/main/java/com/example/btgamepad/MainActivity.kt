@@ -2,6 +2,8 @@ package com.example.btgamepad
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.Intent
@@ -19,6 +21,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -220,6 +224,28 @@ fun GamepadScreen(
 
     var showConnectDialog by remember { mutableStateOf(false) }
 
+    fun dispatchDuckEvent(event: BleUiEvent) {
+        if (event is BleUiEvent.LongClick) {
+            Toast.makeText(context, "Cleared paired hosts • Pairing / Sync", Toast.LENGTH_SHORT).show()
+        }
+        bleServer.stateMachine.onUiEvent(event)
+    }
+
+    // Duck press held back while the system "Turn on Bluetooth?" dialog is showing
+    var pendingDuckEvent by remember { mutableStateOf<BleUiEvent?>(null) }
+    val enableBluetoothLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val event = pendingDuckEvent
+        pendingDuckEvent = null
+        if (result.resultCode != Activity.RESULT_OK) {
+            Toast.makeText(context, "Bluetooth is required to connect", Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        bleServer.start()
+        event?.let { dispatchDuckEvent(it) }
+    }
+
     var buttons by remember { mutableIntStateOf(0) }
     var leftStick by remember { mutableStateOf(Offset.Zero) }
     var rightStick by remember { mutableStateOf(Offset.Zero) }
@@ -259,6 +285,63 @@ fun GamepadScreen(
             bleServer = bleServer,
             context = context,
             onDismiss = { showConnectDialog = false }
+        )
+    }
+
+    val phoneName = bleServer.adapter?.name ?: "this phone"
+
+    // A host keeps reconnecting with a pairing this phone forgot; hosts don't re-pair on their own
+    val staleKeyHost by bleServer.staleKeyHost.collectAsState()
+    staleKeyHost?.let { hostName ->
+        InstructionsDialog(
+            title = "Forget this phone on $hostName",
+            intro = "$hostName keeps trying to connect with an old pairing that this phone no longer has.",
+            sections = listOf(
+                InstructionSection(
+                    "Fix it",
+                    listOf(
+                        "On the other device ($hostName), open the Bluetooth settings.",
+                        "Forget \"$phoneName\".",
+                        "On this phone, long-press the duck to start pairing.",
+                        "On the other device, add \"$phoneName\" again and confirm the code on both screens."
+                    )
+                )
+            ),
+            note = "If it pairs but doesn't reconnect later, restart the other device.",
+            onDismiss = { bleServer.dismissStaleKeyHost() }
+        )
+    }
+
+    val nobodyConnecting by bleServer.nobodyConnecting.collectAsState()
+    if (nobodyConnecting) {
+        InstructionsDialog(
+            title = "Nothing is connecting",
+            intro = "\"$phoneName\" has been visible for 10 seconds, but no device tried to connect.",
+            sections = listOf(
+                InstructionSection(
+                    "Connecting for the first time",
+                    listOf(
+                        "On the other device, open the Bluetooth settings.",
+                        "Add \"$phoneName\".",
+                        "Confirm the code on both screens."
+                    )
+                ),
+                InstructionSection(
+                    "Paired before",
+                    listOf(
+                        "On the other device, forget \"$phoneName\".",
+                        "Add it again."
+                    )
+                ),
+                InstructionSection(
+                    "Still not connecting",
+                    listOf(
+                        "On this phone, open the Bluetooth settings and forget the other device.",
+                        "Long-press the duck and pair again."
+                    )
+                )
+            ),
+            onDismiss = { bleServer.dismissNobodyConnecting() }
         )
     }
 
@@ -332,10 +415,12 @@ fun GamepadScreen(
                 DuckConnectionButton(
                     state = bleState,
                     onUiEvent = { event ->
-                        if (event is BleUiEvent.LongClick) {
-                            Toast.makeText(context, "Cleared paired hosts • Pairing / Sync", Toast.LENGTH_SHORT).show()
+                        if (bleServer.adapter?.isEnabled == true) {
+                            dispatchDuckEvent(event)
+                            return@DuckConnectionButton
                         }
-                        bleServer.stateMachine.onUiEvent(event)
+                        pendingDuckEvent = event
+                        enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
                     },
                     size = 54.dp,
                     usePixelDuck = true
@@ -479,6 +564,51 @@ fun GamepadScreen(
             }
         }
     }
+}
+
+data class InstructionSection(val heading: String, val steps: List<String>)
+
+@Composable
+fun InstructionsDialog(
+    title: String,
+    intro: String,
+    sections: List<InstructionSection>,
+    onDismiss: () -> Unit,
+    note: String? = null
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF22222E),
+        title = { Text(title, color = Color.White) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text(intro, color = Color(0xFFDDDDDD), fontSize = 15.sp)
+                sections.forEach { section ->
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            section.heading,
+                            color = Color(0xFF81D4FA),
+                            fontSize = 15.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                        )
+                        section.steps.forEachIndexed { index, step ->
+                            Row {
+                                Text("${index + 1}.", color = Color(0xFFAAAAAA), modifier = Modifier.width(24.dp))
+                                Text(step, color = Color(0xFFDDDDDD))
+                            }
+                        }
+                    }
+                }
+                note?.let { Text(it, color = Color(0xFFAAAAAA), fontSize = 12.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Got it") }
+        }
+    )
 }
 
 @SuppressLint("MissingPermission")

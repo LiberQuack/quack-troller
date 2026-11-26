@@ -23,6 +23,9 @@ class BleConnectionStateMachine(
             is BleSystemEvent.ConnectionFailed -> handleFailure()
             is BleSystemEvent.Bonding -> handleBonding(event.address)
             is BleSystemEvent.AuthenticationError -> handleAuthError(event.address)
+            // Android tears down the GATT server when Bluetooth goes off; deactivating
+            // closes our handle so the next start rebuilds the HID services from scratch
+            is BleSystemEvent.AdapterOff -> deactivate()
         }
     }
 
