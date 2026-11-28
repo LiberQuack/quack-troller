@@ -358,11 +358,16 @@ class GamepadOverlayService : Service() {
         }
     }
 
-    private fun computeWidgetBoxPx(widget: WidgetConfig, screenW: Int, screenH: Int): Pair<Int, Int> {
-        // Reserve ~54dp top space equivalent to MainActivity header bar for clean proportions
+    // Same reference height as GamepadLayoutCanvas, so islands match the in-app layout on any aspect ratio
+    private fun referenceHeightPx(screenW: Int, screenH: Int): Float {
         val usableH = (screenH - dpToPx(56f)).coerceAtLeast((screenH * 0.80f).toInt())
-        val rawH = (widget.heightRatio * usableH).roundToInt().coerceAtLeast(dpToPx(32f))
-        val rawW = (widget.widthRatio * usableH).roundToInt().coerceAtLeast(dpToPx(32f))
+        return minOf(usableH.toFloat(), screenW / 2.25f)
+    }
+
+    private fun computeWidgetBoxPx(widget: WidgetConfig, screenW: Int, screenH: Int): Pair<Int, Int> {
+        val refH = referenceHeightPx(screenW, screenH)
+        val rawH = (widget.heightRatio * refH).roundToInt().coerceAtLeast(dpToPx(32f))
+        val rawW = (widget.widthRatio * refH).roundToInt().coerceAtLeast(dpToPx(32f))
         val w = if (widget.keepsSquareAspect()) minOf(rawW, rawH).coerceAtMost(screenW) else rawW.coerceAtMost(screenW)
         val h = if (widget.keepsSquareAspect()) w else rawH.coerceAtMost(screenH)
         return Pair(w, h)
@@ -489,11 +494,11 @@ class GamepadOverlayService : Service() {
 
     private fun handleWidgetIslandResize(widgetId: String, dx: Float, dy: Float) {
         val island = widgetIslands[widgetId] ?: return
-        val (_, screenH) = getScreenSize()
-        val usableH = (screenH - dpToPx(56f)).coerceAtLeast((screenH * 0.80f).toInt()).toFloat()
+        val (screenW, screenH) = getScreenSize()
+        val refH = referenceHeightPx(screenW, screenH)
         val cur = island.configState.value
-        val dW = dx / usableH
-        val dH = dy / usableH
+        val dW = dx / refH
+        val dH = dy / refH
         val updated = if (cur.keepsSquareAspect()) {
             val nextSide = cur.heightRatio + (dW + dH) * 0.5f
             cur.copy(widthRatio = nextSide, heightRatio = nextSide).clamped()
