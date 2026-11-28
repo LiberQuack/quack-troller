@@ -36,10 +36,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.btgamepad.Thumbstick
+import com.example.btgamepad.nowMs
 import com.example.btgamepad.layout.*
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -137,7 +139,7 @@ private fun resolveNearestSlot(slots: FourSlotConfig, origin: Offset, pt: Offset
     if (hypot(dx, dy) < deadzonePx) return null
     val assigned = PadSlot.entries.filter { slots.get(it) != null }
     if (assigned.size <= 1) return assigned.firstOrNull()
-    val angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+    val angle = (atan2(dy, dx) * 180f / PI.toFloat())
     return assigned.minByOrNull { slot ->
         var d = (angle - slotAngleDeg(slot)) % 360f
         if (d > 180f) d -= 360f
@@ -162,7 +164,7 @@ private fun hit8WaySlots(slots: FourSlotConfig, center: Offset, pt: Offset, size
     val dx = pt.x - center.x
     val dy = pt.y - center.y
     if (hypot(dx, dy) < sizePx * 0.08f) return emptyList()
-    val deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+    val deg = (atan2(dy, dx) * 180f / PI.toFloat())
     val candidates = when {
         deg in -112.5f..-67.5f -> listOf(PadSlot.TOP)
         deg in -67.5f..-22.5f -> listOf(PadSlot.TOP, PadSlot.RIGHT)
@@ -237,7 +239,7 @@ fun PadWidget(
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val origin = down.position
-                val downMs = System.currentTimeMillis()
+                val downMs = nowMs()
                 crossCenter = origin
                 isTouching = true
                 clearHighlightJob?.cancel()
@@ -263,7 +265,7 @@ fun PadWidget(
                 }
 
                 isTouching = false
-                if (System.currentTimeMillis() - downMs < 150 && combo.isNotEmpty()) {
+                if (nowMs() - downMs < 150 && combo.isNotEmpty()) {
                     val flick = combo.toList()
                     coroutineScope.launch {
                         dispatchSlots(flick)
@@ -500,7 +502,7 @@ fun ShoulderGroupWidget(
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val origin = down.position
-                val downMs = System.currentTimeMillis()
+                val downMs = nowMs()
                 pivot = origin; isTouching = true
                 clearHighlightJob?.cancel()
                 bumperActive = false; triggerFloat = 0f; relativeTrail.clear(); relativeTrail.add(Offset.Zero)
@@ -526,7 +528,7 @@ fun ShoulderGroupWidget(
                 }
 
                 isTouching = false
-                if (System.currentTimeMillis() - downMs < 150 && (peakBumper || peakTrigger > 0f)) {
+                if (nowMs() - downMs < 150 && (peakBumper || peakTrigger > 0f)) {
                     val pB = peakBumper
                     val pT = if (peakTrigger > 0f) peakTrigger.coerceAtLeast(0.85f) else 0f
                     bumperActive = pB; triggerFloat = pT

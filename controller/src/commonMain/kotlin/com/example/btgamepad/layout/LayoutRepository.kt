@@ -1,56 +1,54 @@
 package com.example.btgamepad.layout
 
-import android.content.Context
-import android.content.SharedPreferences
+import com.example.btgamepad.nowMs
+import com.example.btgamepad.randomId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.UUID
 
-class LayoutRepository private constructor(private val prefs: SharedPreferences) {
+// Where the layouts JSON lives: SharedPreferences on Android, the desktop server on the web
+interface LayoutStore {
+    fun load(): String?
+    fun save(json: String)
+}
 
-    private val _document = MutableStateFlow(loadInitialDocument())
+class LayoutRepository(private val store: LayoutStore) {
+
+    private val _document = MutableStateFlow(
+        store.load()?.let(LayoutsDocument::fromJsonString) ?: DefaultLayouts.createDefaultDocument()
+    )
     val document: StateFlow<LayoutsDocument> = _document.asStateFlow()
 
-
-    private fun loadInitialDocument(): LayoutsDocument {
-        val raw = prefs.getString(KEY_LAYOUTS_JSON, null)
-        if (!raw.isNullOrBlank()) {
-            LayoutsDocument.fromJsonString(raw)?.let { return it }
-        }
-        return DefaultLayouts.createDefaultDocument().also {
-            prefs.edit().putString(KEY_LAYOUTS_JSON, it.toJson().toString()).apply()
-        }
+    private fun saveDocumentInternal(doc: LayoutsDocument) {
+        val normalized = doc.copy(updatedAt = nowMs())
+        _document.value = normalized
+        store.save(normalized.toJsonString())
     }
 
-    @Synchronized
-    private fun saveDocumentInternal(doc: LayoutsDocument) {
-        val normalized = doc.copy(updatedAt = System.currentTimeMillis())
-        _document.value = normalized
-        prefs.edit().putString(KEY_LAYOUTS_JSON, normalized.toJson().toString()).apply()
+    // A document that was saved elsewhere (another client); shown without saving it back
+    fun replaceDocument(doc: LayoutsDocument) {
+        _document.value = doc
     }
 
     fun activeLayout(): GamepadLayout = _document.value.activeLayout()
 
-    @Synchronized
     fun selectLayout(layoutId: String) {
         val current = _document.value
         if (current.layouts.none { it.id == layoutId }) return
         saveDocumentInternal(current.copy(activeLayoutId = layoutId))
     }
 
-    @Synchronized
     fun addLayout(name: String, copyFromLayoutId: String? = null): GamepadLayout {
         val current = _document.value
         val trimmedName = name.trim().ifEmpty { "Layout ${current.layouts.size + 1}" }
         val sourceWidgets = copyFromLayoutId?.let { srcId ->
             current.layouts.firstOrNull { it.id == srcId }?.widgets?.map {
-                it.copy(id = "w_${UUID.randomUUID().toString().take(6)}")
+                it.copy(id = "w_${randomId(6)}")
             }
         } ?: DefaultLayouts.defaultWidgets()
 
         val newLayout = GamepadLayout(
-            id = "layout_${UUID.randomUUID().toString().take(8)}",
+            id = "layout_${randomId(8)}",
             name = trimmedName,
             widgets = sourceWidgets
         )
@@ -63,12 +61,11 @@ class LayoutRepository private constructor(private val prefs: SharedPreferences)
         return newLayout
     }
 
-    @Synchronized
     fun addEmptyLayout(name: String): GamepadLayout {
         val current = _document.value
         val trimmedName = name.trim().ifEmpty { "Custom ${current.layouts.size + 1}" }
         val newLayout = GamepadLayout(
-            id = "layout_${UUID.randomUUID().toString().take(8)}",
+            id = "layout_${randomId(8)}",
             name = trimmedName,
             widgets = emptyList()
         )
@@ -81,7 +78,6 @@ class LayoutRepository private constructor(private val prefs: SharedPreferences)
         return newLayout
     }
 
-    @Synchronized
     fun renameLayout(layoutId: String, newName: String) {
         val trimmed = newName.trim()
         if (trimmed.isEmpty()) return
@@ -92,7 +88,6 @@ class LayoutRepository private constructor(private val prefs: SharedPreferences)
         saveDocumentInternal(current.copy(layouts = updated))
     }
 
-    @Synchronized
     fun deleteLayout(layoutId: String) {
         val current = _document.value
         val remaining = current.layouts.filterNot { it.id == layoutId }
@@ -105,7 +100,6 @@ class LayoutRepository private constructor(private val prefs: SharedPreferences)
         saveDocumentInternal(current.copy(activeLayoutId = nextActive, layouts = finalLayouts))
     }
 
-    @Synchronized
     fun resetLayoutToDefault(layoutId: String) {
         val current = _document.value
         val updated = current.layouts.map {
@@ -114,7 +108,6 @@ class LayoutRepository private constructor(private val prefs: SharedPreferences)
         saveDocumentInternal(current.copy(layouts = updated))
     }
 
-    @Synchronized
     fun updateLayoutWidgets(layoutId: String, widgets: List<WidgetConfig>) {
         val current = _document.value
         val clamped = widgets.map { it.clamped() }
@@ -124,7 +117,6 @@ class LayoutRepository private constructor(private val prefs: SharedPreferences)
         saveDocumentInternal(current.copy(layouts = updated))
     }
 
-    @Synchronized
     fun addWidget(layoutId: String, widget: WidgetConfig) {
         val current = _document.value
         val updated = current.layouts.map {
@@ -133,7 +125,6 @@ class LayoutRepository private constructor(private val prefs: SharedPreferences)
         saveDocumentInternal(current.copy(layouts = updated))
     }
 
-    @Synchronized
     fun updateWidget(layoutId: String, widget: WidgetConfig) {
         val current = _document.value
         val clamped = widget.clamped()
@@ -147,7 +138,6 @@ class LayoutRepository private constructor(private val prefs: SharedPreferences)
         saveDocumentInternal(current.copy(layouts = updated))
     }
 
-    @Synchronized
     fun deleteWidget(layoutId: String, widgetId: String) {
         val current = _document.value
         val updated = current.layouts.map { layout ->
@@ -160,21 +150,5 @@ class LayoutRepository private constructor(private val prefs: SharedPreferences)
         saveDocumentInternal(current.copy(layouts = updated))
     }
 
-    companion object {
-        private const val PREFS_NAME = "quack_layouts_prefs"
-        private const val KEY_LAYOUTS_JSON = "layouts_document_v1"
-
-        @Volatile
-        private var instance: LayoutRepository? = null
-
-        fun getInstance(context: Context): LayoutRepository {
-            return instance ?: synchronized(this) {
-                instance ?: LayoutRepository(
-                    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                ).also { instance = it }
-            }
-        }
-
-        fun createForTest(prefs: SharedPreferences): LayoutRepository = LayoutRepository(prefs)
-    }
+    companion object
 }

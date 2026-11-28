@@ -1,6 +1,5 @@
 package com.example.btgamepad.ui
 
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -25,7 +24,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,7 +46,6 @@ fun GamepadLayoutCanvas(
     onOpenLayoutManager: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
     var selectedWidgetId by remember(layout.id, isEditMode) { mutableStateOf<String?>(null) }
     var editingWidget by remember { mutableStateOf<WidgetConfig?>(null) }
     var showAddWidgetDialog by remember { mutableStateOf(false) }
@@ -173,7 +170,7 @@ fun GamepadLayoutCanvas(
                                             onDragCancel = commit
                                         )
                                     }
-                            ) { Text("⤢", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+                            ) { Text("↘", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
                         }
                     }
                 }
@@ -254,7 +251,6 @@ fun GamepadLayoutCanvas(
                     onClick = {
                         repository.resetLayoutToDefault(layout.id)
                         selectedWidgetId = null; showResetConfirm = false
-                        Toast.makeText(context, "Reset to default layout", Toast.LENGTH_SHORT).show()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
                 ) { Text("Reset", color = Color.White) }
@@ -525,7 +521,6 @@ fun LayoutManagerDialog(
     onDismiss: () -> Unit,
     onEnterEditMode: () -> Unit
 ) {
-    val context = LocalContext.current
     val doc by repository.document.collectAsState()
     var showNew by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<GamepadLayout?>(null) }
@@ -566,7 +561,7 @@ fun LayoutManagerDialog(
                         IconButton({ renaming = item }, Modifier.size(30.dp)) {
                             Text("Aa", color = Color(0xFF81D4FA), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
-                        IconButton({ repository.resetLayoutToDefault(item.id); Toast.makeText(context, "Reset \"${item.name}\" to default", Toast.LENGTH_SHORT).show() }, Modifier.size(30.dp)) {
+                        IconButton({ repository.resetLayoutToDefault(item.id) }, Modifier.size(30.dp)) {
                             Icon(Icons.Default.Refresh, "Reset", tint = Color(0xFFFFD54F), modifier = Modifier.size(16.dp))
                         }
                         IconButton({ repository.deleteLayout(item.id) }, Modifier.size(30.dp)) {

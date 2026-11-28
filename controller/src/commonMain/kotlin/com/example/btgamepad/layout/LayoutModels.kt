@@ -1,9 +1,22 @@
 package com.example.btgamepad.layout
 
 import com.example.btgamepad.XboxButtons
-import org.json.JSONArray
-import org.json.JSONObject
-import java.util.UUID
+import com.example.btgamepad.nowMs
+import com.example.btgamepad.randomId
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+// Lenient readers: saved layouts may come from older versions or the other client
+private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+private fun JsonObject.float(key: String, default: Float): Float = (this[key] as? JsonPrimitive)?.floatOrNull ?: default
+private fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
+private fun JsonObject.objects(key: String): List<JsonObject> = (this[key] as? JsonArray)?.filterIsInstance<JsonObject>() ?: emptyList()
 
 enum class GamepadInput(
     val id: String,
@@ -103,24 +116,24 @@ data class FourSlotConfig(
 
     fun assignedCount(): Int = listOfNotNull(top, right, bottom, left).size
 
-    fun toJson(): JSONObject = JSONObject().apply {
-        put("top", top?.id ?: JSONObject.NULL)
-        put("right", right?.id ?: JSONObject.NULL)
-        put("bottom", bottom?.id ?: JSONObject.NULL)
-        put("left", left?.id ?: JSONObject.NULL)
+    fun toJson(): JsonObject = buildJsonObject {
+        put("top", top?.id)
+        put("right", right?.id)
+        put("bottom", bottom?.id)
+        put("left", left?.id)
     }
 
     companion object {
-        fun fromJson(obj: JSONObject?): FourSlotConfig {
+        fun fromJson(obj: JsonObject?): FourSlotConfig {
             if (obj == null) return FourSlotConfig()
-            val opt = { k: String -> GamepadInput.fromId(obj.optString(k, "").takeIf { !obj.isNull(k) }) }
+            val opt = { k: String -> GamepadInput.fromId(obj.str(k)) }
             return FourSlotConfig(opt("top"), opt("right"), opt("bottom"), opt("left"))
         }
     }
 }
 
 data class WidgetConfig(
-    val id: String = UUID.randomUUID().toString().take(8),
+    val id: String = randomId(8),
     val type: WidgetType,
     val x: Float,
     val y: Float,
@@ -161,92 +174,94 @@ data class WidgetConfig(
         return copy(x = x.coerceIn(0f, 1f), y = y.coerceIn(0f, 1f), widthRatio = w, heightRatio = h)
     }
 
-    fun toJson(): JSONObject = JSONObject().apply {
+    fun toJson(): JsonObject = buildJsonObject {
         put("id", id); put("type", type.id)
-        put("x", x.toDouble()); put("y", y.toDouble())
-        put("widthRatio", widthRatio.toDouble()); put("heightRatio", heightRatio.toDouble())
+        put("x", x); put("y", y)
+        put("widthRatio", widthRatio); put("heightRatio", heightRatio)
         put("shape", shape.id); put("mode", mode.id); put("label", label)
-        put("input", input?.id ?: JSONObject.NULL)
+        put("input", input?.id)
         put("slots", slots.toJson())
         put("stickSide", stickSide.id)
-        put("doubleTapAction", doubleTapAction?.id ?: JSONObject.NULL)
+        put("doubleTapAction", doubleTapAction?.id)
         put("shoulderSide", shoulderSide.id)
     }
 
     companion object {
-        fun fromJson(obj: JSONObject): WidgetConfig {
-            val type = WidgetType.fromId(obj.optString("type", "single_button"))
-            val optIn = { k: String -> GamepadInput.fromId(obj.optString(k, "").takeIf { !obj.isNull(k) }) }
+        fun fromJson(obj: JsonObject): WidgetConfig {
+            val type = WidgetType.fromId(obj.str("type"))
+            var defaultMode = "glide"
+            if (type == WidgetType.SINGLE_BUTTON) {
+                defaultMode = "tap"
+            }
             return WidgetConfig(
-                id = obj.optString("id", UUID.randomUUID().toString().take(8)),
+                id = obj.str("id") ?: randomId(8),
                 type = type,
-                x = obj.optDouble("x", 0.5).toFloat(),
-                y = obj.optDouble("y", 0.5).toFloat(),
-                widthRatio = obj.optDouble("widthRatio", 0.2).toFloat(),
-                heightRatio = obj.optDouble("heightRatio", 0.2).toFloat(),
-                shape = ButtonShape.fromId(obj.optString("shape", "circle")),
-                mode = TouchInputMode.fromId(obj.optString("mode", if (type == WidgetType.SINGLE_BUTTON) "tap" else "glide")),
-                label = obj.optString("label", ""),
-                input = optIn("input"),
-                slots = FourSlotConfig.fromJson(obj.optJSONObject("slots")),
-                stickSide = StickSide.fromId(obj.optString("stickSide", "left")),
-                doubleTapAction = optIn("doubleTapAction"),
-                shoulderSide = ShoulderSideConfig.fromId(obj.optString("shoulderSide", "left"))
+                x = obj.float("x", 0.5f),
+                y = obj.float("y", 0.5f),
+                widthRatio = obj.float("widthRatio", 0.2f),
+                heightRatio = obj.float("heightRatio", 0.2f),
+                shape = ButtonShape.fromId(obj.str("shape")),
+                mode = TouchInputMode.fromId(obj.str("mode") ?: defaultMode),
+                label = obj.str("label") ?: "",
+                input = GamepadInput.fromId(obj.str("input")),
+                slots = FourSlotConfig.fromJson(obj.obj("slots")),
+                stickSide = StickSide.fromId(obj.str("stickSide")),
+                doubleTapAction = GamepadInput.fromId(obj.str("doubleTapAction")),
+                shoulderSide = ShoulderSideConfig.fromId(obj.str("shoulderSide"))
             ).clamped()
         }
     }
 }
 
 data class GamepadLayout(val id: String, val name: String, val widgets: List<WidgetConfig>) {
-    fun toJson(): JSONObject = JSONObject().apply {
+    fun toJson(): JsonObject = buildJsonObject {
         put("id", id); put("name", name)
-        put("widgets", JSONArray().apply { widgets.forEach { put(it.toJson()) } })
+        put("widgets", JsonArray(widgets.map { it.toJson() }))
     }
 
     companion object {
-        fun fromJson(obj: JSONObject): GamepadLayout {
-            val arr = obj.optJSONArray("widgets") ?: JSONArray()
-            val list = List(arr.length()) { i -> arr.optJSONObject(i) }.mapNotNull { it?.let(WidgetConfig::fromJson) }
-            return GamepadLayout(
-                id = obj.optString("id", UUID.randomUUID().toString().take(8)),
-                name = obj.optString("name", "Layout"),
-                widgets = list
-            )
-        }
+        fun fromJson(obj: JsonObject): GamepadLayout = GamepadLayout(
+            id = obj.str("id") ?: randomId(8),
+            name = obj.str("name") ?: "Layout",
+            widgets = obj.objects("widgets").map(WidgetConfig::fromJson)
+        )
     }
 }
 
 data class LayoutsDocument(
     val version: Int = 1,
     val activeLayoutId: String = DEFAULT_LAYOUT_ID,
-    val updatedAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = nowMs(),
     val layouts: List<GamepadLayout> = listOf(DefaultLayouts.createDefaultLayout())
 ) {
     fun activeLayout(): GamepadLayout = layouts.firstOrNull { it.id == activeLayoutId } ?: layouts.first()
 
-    fun toJson(): JSONObject = JSONObject().apply {
+    fun toJson(): JsonObject = buildJsonObject {
         put("version", version); put("activeLayoutId", activeLayoutId); put("updatedAt", updatedAt)
-        put("layouts", JSONArray().apply { layouts.forEach { put(it.toJson()) } })
+        put("layouts", JsonArray(layouts.map { it.toJson() }))
     }
+
+    fun toJsonString(): String = toJson().toString()
 
     companion object {
         const val DEFAULT_LAYOUT_ID = "default"
 
-        fun fromJson(obj: JSONObject): LayoutsDocument {
-            val arr = obj.optJSONArray("layouts") ?: JSONArray()
-            val parsed = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(GamepadLayout::fromJson) }
-            val safe = parsed.ifEmpty { listOf(DefaultLayouts.createDefaultLayout()) }
-            val req = obj.optString("activeLayoutId", safe.first().id)
+        fun fromJson(obj: JsonObject): LayoutsDocument {
+            val layouts = obj.objects("layouts").map(GamepadLayout::fromJson).ifEmpty { listOf(DefaultLayouts.createDefaultLayout()) }
+            val requestedId = obj.str("activeLayoutId")
+            val activeId = layouts.firstOrNull { it.id == requestedId }?.id ?: layouts.first().id
             return LayoutsDocument(
-                version = obj.optInt("version", 1),
-                activeLayoutId = if (safe.any { it.id == req }) req else safe.first().id,
-                updatedAt = obj.optLong("updatedAt", System.currentTimeMillis()),
-                layouts = safe
+                version = (obj["version"] as? JsonPrimitive)?.longOrNull?.toInt() ?: 1,
+                activeLayoutId = activeId,
+                updatedAt = (obj["updatedAt"] as? JsonPrimitive)?.longOrNull ?: nowMs(),
+                layouts = layouts
             )
         }
 
-        fun fromJsonString(json: String): LayoutsDocument? =
-            try { fromJson(JSONObject(json)) } catch (_: Exception) { null }
+        fun fromJsonString(json: String): LayoutsDocument? {
+            val obj = runCatching { Json.parseToJsonElement(json) }.getOrNull() as? JsonObject ?: return null
+            return fromJson(obj)
+        }
     }
 }
 
@@ -276,10 +291,10 @@ object DefaultLayouts {
         GamepadLayout(id, name, defaultWidgets())
 
     fun createDefaultDocument() =
-        LayoutsDocument(1, LayoutsDocument.DEFAULT_LAYOUT_ID, System.currentTimeMillis(), listOf(createDefaultLayout()))
+        LayoutsDocument(1, LayoutsDocument.DEFAULT_LAYOUT_ID, nowMs(), listOf(createDefaultLayout()))
 
     fun createTemplateWidget(type: WidgetType): WidgetConfig {
-        val id = "w_${UUID.randomUUID().toString().take(6)}"
+        val id = "w_${randomId(6)}"
         return when (type) {
             WidgetType.SINGLE_BUTTON -> WidgetConfig(id, type, 0.5f, 0.45f, 0.22f, 0.22f, ButtonShape.CIRCLE, TouchInputMode.TAP, "A", GamepadInput.A)
             WidgetType.FOUR_BUTTON -> WidgetConfig(id, type, 0.5f, 0.5f, 0.50f, 0.50f, mode = TouchInputMode.TAP, slots = abxySlots)

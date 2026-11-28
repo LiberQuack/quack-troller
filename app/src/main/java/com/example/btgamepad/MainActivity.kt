@@ -41,6 +41,7 @@ import com.example.btgamepad.ble.state.BleState
 import com.example.btgamepad.ble.state.BleUiEvent
 import com.example.btgamepad.layout.GamepadInputAggregator
 import com.example.btgamepad.layout.LayoutRepository
+import com.example.btgamepad.layout.getInstance
 import com.example.btgamepad.ui.AppMode
 import com.example.btgamepad.ui.DuckConnectionButton
 import com.example.btgamepad.ui.GamepadLayoutCanvas

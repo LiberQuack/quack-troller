@@ -72,28 +72,25 @@ Serve the Quack-Troller gamepad directly from your desktop! Any web client (mobi
 
 ### ✨ Highlights
 - **Blazing-Fast Rust Daemon**: Single standalone binary (~4 MB) built with `tokio` and `axum` with zero external runtime dependencies.
-- **Embedded Web Assets**: Static HTML5/CSS/JS assets are compiled directly into the binary with optional directory live-reloading.
-- **Exact Behavior & Visual Consistency**: Accurately mirrors the Android Jetpack Compose app:
-  - 8-bit retro pixel duck icon with dynamic status-driven glowing LED ring.
-  - Multi-touch analog thumbsticks with 10% radial deadzone, circle clamping, and L3/R3 clicks (<250ms tap).
-  - Directional touchpad with angular partitioning, alternating gray quadrant styling, rotated dashed dividers, and finger trails.
-  - Action touchpad (ABXY) with quadrant markers, halos, and color coding.
-  - Dual-zone shoulder touchpads (LB/LT and RB/RT) with slide triggers.
+- **Same controller UI as the app**: the web client is the Android app's Compose widgets and layout editor (`controller/` module) compiled to WebAssembly. Layouts edited in the browser are saved on the desktop and synced to every connected browser.
 - **Smart Network Adapter Selection**: Queries the kernel routing table to automatically select the reachable LAN/Wi-Fi adapter, ignoring Docker bridges (`docker0`, `br-*`), loopback, or VM interfaces (`virbr0`).
 - **QR Code Quick Connect**:
   - **Desktop GUI Window**: When a display (`$WAYLAND_DISPLAY` or `$DISPLAY`) is detected, opens a clean desktop GUI with the QR code, plain text URL, "Copy Link" button, and live network adapter switcher.
   - **Terminal / Headless Mode**: When running over SSH or without a display (or with `--terminal-only`), renders a crisp Unicode QR code directly inside the terminal.
 - **Direct Linux `/dev/uinput` Controller**: Registers as `/dev/input/jsX` and `/dev/input/eventX` (Valve Steam Controller VID `0x28DE`, PID `0x11FF`).
-- **Mobile Friendly**: Includes Screen Wake Lock API and Fullscreen mode.
+- **Browser support**: needs WebAssembly GC (Chrome/Edge 119+, Firefox 120+, Safari 18.2+). First load is about 5 MB (gzipped).
 
 ### 🚀 Running the Desktop Server
 
 ```bash
-# 1. Build release binary
+# 1. Build the web client (Compose for Web) into desktop-server/web
+./gradlew :controller:syncWebClient
+
+# 2. Build release binary
 cd desktop-server
 cargo build --release
 
-# 2. Run the server (auto-detects display, network adapter, and binds to port 8080)
+# 3. Run the server (auto-detects display, network adapter, and binds to port 8080)
 ./target/release/quack-troller-server --port 8080
 
 # Optional flags:

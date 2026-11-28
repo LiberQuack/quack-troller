@@ -57,7 +57,6 @@ class GamepadInputAggregator(
     private val contributions = linkedMapOf<String, WidgetInputContribution>()
     private var lastDispatched: AggregatedGamepadState = AggregatedGamepadState()
 
-    @Synchronized
     fun updateWidget(widgetId: String, contribution: WidgetInputContribution) {
         if (contribution == WidgetInputContribution()) {
             contributions.remove(widgetId)
@@ -67,14 +66,12 @@ class GamepadInputAggregator(
         recomputeAndDispatch()
     }
 
-    @Synchronized
     fun removeWidget(widgetId: String) {
         if (contributions.remove(widgetId) != null) {
             recomputeAndDispatch()
         }
     }
 
-    @Synchronized
     fun clearAll() {
         contributions.clear()
         recomputeAndDispatch()

@@ -88,7 +88,7 @@ fun Thumbstick(
                     Modifier.pointerInput(sizePx, hasDoubleTap, enableSingleTapClick) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
-                            val touchDownTime = System.currentTimeMillis()
+                            val touchDownTime = nowMs()
                             var hasDragged = false
 
                             val isSecondTap = hasDoubleTap && (touchDownTime - lastQuickTapUpTime in 1..320L)
@@ -132,7 +132,7 @@ fun Thumbstick(
                                 updateThumbPosition(pointer.position)
                             }
 
-                            val duration = System.currentTimeMillis() - touchDownTime
+                            val duration = nowMs() - touchDownTime
                             if (isSecondTap) {
                                 val remainingPulse = (70L - duration).coerceAtLeast(0L)
                                 if (remainingPulse > 0L) {
@@ -147,7 +147,7 @@ fun Thumbstick(
                                 }
                             } else if (!hasDragged && duration < 250L) {
                                 if (hasDoubleTap) {
-                                    lastQuickTapUpTime = System.currentTimeMillis()
+                                    lastQuickTapUpTime = nowMs()
                                 }
                                 if (enableSingleTapClick) {
                                     coroutineScope.launch {

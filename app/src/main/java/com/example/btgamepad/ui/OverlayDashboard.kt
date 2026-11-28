@@ -32,6 +32,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.example.btgamepad.PixelDuckIcon
 import com.example.btgamepad.layout.LayoutRepository
+import com.example.btgamepad.layout.getInstance
 import com.example.btgamepad.overlay.GamepadOverlayService
 import rikka.shizuku.Shizuku
 

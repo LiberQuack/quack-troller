@@ -9,7 +9,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
     },
-    http::{header, HeaderMap, HeaderValue},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -28,11 +28,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 use uinput::{VirtualGamepad, NEUTRAL_REPORT};
 use tokio::sync::{broadcast, RwLock};
+use tower_http::compression::CompressionLayer;
+use tower_http::services::ServeDir;
 
-// Embedded static web fallback assets
-const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
-const EMBEDDED_STYLE_CSS: &str = include_str!("../web/style.css");
-const EMBEDDED_GAMEPAD_JS: &str = include_str!("../web/gamepad.js");
 
 const CLIENT_COOKIE_NAME: &str = "qt_client_id";
 const MAX_RESERVED_SLOTS: usize = 16;
@@ -54,8 +52,8 @@ struct Cli {
     #[arg(long, default_value = "Quack-Troller Virtual Pad")]
     name: String,
 
-    /// Path to custom web assets directory
-    #[arg(short, long, default_value = "./web")]
+    /// Built web client (./gradlew :controller:syncWebClient writes it here)
+    #[arg(short, long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/web"))]
     web_dir: PathBuf,
 
     /// Path to persisted layouts JSON file
@@ -330,10 +328,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app = Router::new()
             .route("/", get(serve_index))
             .route("/index.html", get(serve_index))
-            .route("/style.css", get(serve_style))
-            .route("/gamepad.js", get(serve_js))
             .route("/ws", get(ws_handler))
-            .layer(tower_http::cors::CorsLayer::permissive())
+            .fallback_service(ServeDir::new(&server_state.web_dir))
+            .layer(CompressionLayer::new())
             .with_state(server_state);
 
         let bind_addr: SocketAddr = format!("{}:{}", host, port)
@@ -385,20 +382,17 @@ async fn update_and_broadcast_layouts(state: &AppState, doc: Value) {
     let _ = state.layouts_tx.send(msg);
 }
 
-// Files in --web-dir take precedence so the web client can be edited without rebuilding
-async fn serve_asset(state: &AppState, name: &str, embedded: &str, content_type: &'static str) -> Response {
-    let body = tokio::fs::read_to_string(state.web_dir.join(name))
-        .await
-        .unwrap_or_else(|_| embedded.to_string());
-    (
-        [(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-store")],
+// The index sets the cookie that keeps a phone on the same controller slot across reconnects
+async fn serve_index(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
+    let Ok(body) = tokio::fs::read_to_string(state.web_dir.join("index.html")).await else {
+        let msg = format!("Web client not found in {}. Build it with: ./gradlew :controller:syncWebClient", state.web_dir.display());
+        return (StatusCode::SERVICE_UNAVAILABLE, msg).into_response();
+    };
+    let mut resp = (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
         body,
     )
-        .into_response()
-}
-
-async fn serve_index(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
-    let mut resp = serve_asset(&state, "index.html", EMBEDDED_INDEX_HTML, "text/html; charset=utf-8").await;
+        .into_response();
     if extract_cookie(&headers, CLIENT_COOKIE_NAME).is_some() {
         return resp;
     }
@@ -407,14 +401,6 @@ async fn serve_index(headers: HeaderMap, State(state): State<Arc<AppState>>) -> 
         resp.headers_mut().insert(header::SET_COOKIE, value);
     }
     resp
-}
-
-async fn serve_style(State(state): State<Arc<AppState>>) -> Response {
-    serve_asset(&state, "style.css", EMBEDDED_STYLE_CSS, "text/css").await
-}
-
-async fn serve_js(State(state): State<Arc<AppState>>) -> Response {
-    serve_asset(&state, "gamepad.js", EMBEDDED_GAMEPAD_JS, "application/javascript").await
 }
 
 async fn ws_handler(
