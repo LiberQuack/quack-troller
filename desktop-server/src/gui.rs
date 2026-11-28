@@ -179,20 +179,44 @@ impl eframe::App for DesktopGuiApp {
                     }
                 });
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
                 // Footer Status Info
                 let active_clients = self.state.active_clients.load(std::sync::atomic::Ordering::Relaxed);
                 let total_reports = self.state.total_reports.load(std::sync::atomic::Ordering::Relaxed);
-                let vpad_status = match self.state.virtual_gamepad.is_some() {
-                    true => "Virtual Pad: Active (/dev/uinput)",
-                    false => "Virtual Pad: Disabled (Web Only)",
+                let vpad_status = if self.state.uinput_enabled {
+                    "Virtual Pads: Per-Client (/dev/uinput)"
+                } else {
+                    "Virtual Pads: Disabled (Web Only)"
+                };
+                let slots_text = match self.state.slot_manager.try_lock() {
+                    Ok(mgr) => {
+                        let active_labels: Vec<String> = mgr
+                            .slots
+                            .iter()
+                            .filter(|s| s.connected)
+                            .map(|s| format!("P{}", s.slot))
+                            .collect();
+                        if active_labels.is_empty() {
+                            "0 active".to_string()
+                        } else {
+                            format!("{} ({})", active_labels.len(), active_labels.join(", "))
+                        }
+                    }
+                    Err(_) => format!("{}", active_clients),
+                };
+                let layout_info = match self.state.layouts.try_read() {
+                    Ok(doc) => format!("Layout: {} ({} saved)", doc.active_layout_name(), doc.layouts.len()),
+                    Err(_) => "Layout: ...".to_string(),
                 };
 
                 ui.label(
-                    egui::RichText::new(format!("{} | Connected: {} | Reports: {}", vpad_status, active_clients, total_reports))
-                        .size(11.0)
-                        .color(egui::Color32::from_rgb(130, 130, 150)),
+                    egui::RichText::new(format!(
+                        "{} | Clients: {} | Reports: {}\n{}",
+                        vpad_status, slots_text, total_reports, layout_info
+                    ))
+                    .size(11.0)
+                    .color(egui::Color32::from_rgb(130, 130, 150)),
                 );
             });
         });

@@ -20,17 +20,17 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -38,17 +38,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import com.example.btgamepad.ble.state.BleState
 import com.example.btgamepad.ble.state.BleUiEvent
+import com.example.btgamepad.layout.GamepadInputAggregator
+import com.example.btgamepad.layout.LayoutRepository
 import com.example.btgamepad.ui.AppMode
 import com.example.btgamepad.ui.DuckConnectionButton
+import com.example.btgamepad.ui.GamepadLayoutCanvas
+import com.example.btgamepad.ui.LayoutManagerDialog
 import com.example.btgamepad.ui.ModeToggleSwitch
 import com.example.btgamepad.ui.OverlayDashboard
 import kotlinx.coroutines.delay
@@ -73,6 +77,9 @@ class MainActivity : ComponentActivity() {
         bleServer = BleGamepadServer(applicationContext)
         httpServer = DebugHttpServer(8080, bleServer)
         httpServer.start()
+
+        // Initialize layout repository eagerly
+        LayoutRepository.getInstance(applicationContext)
 
         try {
             Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
@@ -222,7 +229,28 @@ fun GamepadScreen(
     val currentBtName by bleServer.currentBluetoothName.collectAsState()
     val lastConnectedName by bleServer.lastConnectedName.collectAsState()
 
+    val layoutRepo = remember { LayoutRepository.getInstance(context) }
+    val layoutsDoc by layoutRepo.document.collectAsState()
+    val activeLayout = layoutsDoc.activeLayout()
+
     var showConnectDialog by remember { mutableStateOf(false) }
+    var showLayoutManager by remember { mutableStateOf(false) }
+    var isEditMode by remember { mutableStateOf(false) }
+
+    val aggregator = remember {
+        GamepadInputAggregator { state ->
+            bleServer.sendReport(
+                buttons = state.buttons,
+                lx = state.lx,
+                ly = state.ly,
+                rx = state.rx,
+                ry = state.ry,
+                lt = state.lt,
+                rt = state.rt
+            )
+        }
+    }
+    DisposableEffect(Unit) { onDispose { aggregator.clearAll() } }
 
     fun dispatchDuckEvent(event: BleUiEvent) {
         if (event is BleUiEvent.LongClick) {
@@ -231,7 +259,6 @@ fun GamepadScreen(
         bleServer.stateMachine.onUiEvent(event)
     }
 
-    // Duck press held back while the system "Turn on Bluetooth?" dialog is showing
     var pendingDuckEvent by remember { mutableStateOf<BleUiEvent?>(null) }
     val enableBluetoothLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -246,40 +273,6 @@ fun GamepadScreen(
         event?.let { dispatchDuckEvent(it) }
     }
 
-    var buttons by remember { mutableIntStateOf(0) }
-    var leftStick by remember { mutableStateOf(Offset.Zero) }
-    var rightStick by remember { mutableStateOf(Offset.Zero) }
-    var ltValue by remember { mutableFloatStateOf(0f) }
-    var rtValue by remember { mutableFloatStateOf(0f) }
-
-    // Stream report updates whenever inputs change
-    LaunchedEffect(buttons, leftStick, rightStick, ltValue, rtValue) {
-        bleServer.sendReport(
-            buttons = buttons,
-            lx = leftStick.x,
-            ly = leftStick.y,
-            rx = rightStick.x,
-            ry = rightStick.y,
-            lt = ltValue,
-            rt = rtValue
-        )
-    }
-
-    fun updateButton(mask: Int, pressed: Boolean) {
-        buttons = if (pressed) buttons or mask else buttons and mask.inv()
-    }
-
-    val faceButtonsMask = BleGamepadServer.BTN_A or BleGamepadServer.BTN_B or BleGamepadServer.BTN_X or BleGamepadServer.BTN_Y
-    fun updateFaceButtons(activeMask: Int) {
-        buttons = (buttons and faceButtonsMask.inv()) or (activeMask and faceButtonsMask)
-    }
-
-    val dpadMask = BleGamepadServer.BTN_DPAD_UP or BleGamepadServer.BTN_DPAD_DOWN or BleGamepadServer.BTN_DPAD_LEFT or BleGamepadServer.BTN_DPAD_RIGHT
-    fun updateDpadButtons(activeMask: Int) {
-        buttons = (buttons and dpadMask.inv()) or (activeMask and dpadMask)
-    }
-
-    // Connect Device Selection Dialog
     if (showConnectDialog) {
         ConnectDeviceDialog(
             bleServer = bleServer,
@@ -288,9 +281,16 @@ fun GamepadScreen(
         )
     }
 
+    if (showLayoutManager) {
+        LayoutManagerDialog(
+            repository = layoutRepo,
+            onDismiss = { showLayoutManager = false },
+            onEnterEditMode = { isEditMode = true }
+        )
+    }
+
     val phoneName = bleServer.adapter?.name ?: "this phone"
 
-    // A host keeps reconnecting with a pairing this phone forgot; hosts don't re-pair on their own
     val staleKeyHost by bleServer.staleKeyHost.collectAsState()
     staleKeyHost?.let { hostName ->
         InstructionsDialog(
@@ -345,27 +345,73 @@ fun GamepadScreen(
         )
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp)) {
-        // Top status and Bluetooth connection action bar:
-        // Left: Mode Switcher (Bluetooth / Overlay)
-        // Center: [Status Label] - [Duck Guide Button] - [BT Name Label]
-        // Right: [Disconnect] [Advanced]
-        Box(
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp)) {
+        // Top status and Bluetooth connection action bar
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            contentAlignment = Alignment.Center
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // Mode Switcher on Left
-            Box(modifier = Modifier.align(Alignment.CenterStart)) {
+            // Left: Mode Switcher + Active Layout Picker
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 ModeToggleSwitch(currentMode = currentMode, onModeChange = onModeChange)
+
+                Surface(
+                    color = Color(0xFF242535),
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF3E4058)),
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clickable { showLayoutManager = true }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text("📐", fontSize = 11.sp)
+                        Text(
+                            text = activeLayout.name,
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 88.dp)
+                        )
+                        Text("▾", color = Color(0xFF81D4FA), fontSize = 11.sp)
+                    }
+                }
+
+                IconButton(
+                    onClick = { isEditMode = !isEditMode },
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isEditMode) Color(0xFF00E5FF) else Color(0xFF242535))
+                        .border(
+                            1.dp,
+                            if (isEditMode) Color(0xFF00E5FF) else Color(0xFF3E4058),
+                            RoundedCornerShape(10.dp)
+                        )
+                ) {
+                    Icon(
+                        Icons.Default.Edit,
+                        contentDescription = "Edit Layout",
+                        tint = if (isEditMode) Color.Black else Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
 
-            // Group of 3 centered together: [Status Label] - [Duck Guide Button] - [BT Name Label]
+            // Center: Status Label + Duck Guide Button + BT Name Label
             Row(
-                modifier = Modifier.align(Alignment.Center),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Left Label: Connection status with indicator dot & Last Connected sub-label
                 Column(
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.Center
@@ -393,25 +439,29 @@ fun GamepadScreen(
                                 is BleState.Connected -> "Connected: ${bleServer.connectedDevice?.name ?: lastConnectedName.ifEmpty { "Host" }}"
                                 is BleState.Pairing -> "Pairing / Sync"
                                 is BleState.PairingBonding -> "Bonding: ${st.address}..."
-                                is BleState.Reconnecting -> "Reconnecting (attempt ${st.attempt})..."
+                                is BleState.Reconnecting -> "Reconnecting (${st.attempt})..."
                                 is BleState.Deactivated -> "Disconnected"
                             },
                             color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 120.dp)
                         )
                     }
                     if (bleState !is BleState.Connected && lastConnectedName.isNotEmpty()) {
                         Text(
-                            text = "Last Connected: $lastConnectedName",
-                            fontSize = 10.sp,
+                            text = "Last: $lastConnectedName",
+                            fontSize = 9.sp,
                             color = Color(0xFFAAAAAA),
-                            fontWeight = androidx.compose.ui.text.font.FontWeight.Normal
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 120.dp)
                         )
                     }
                 }
 
-                // Center Duck Connection Button with dynamic animated LED ring
                 DuckConnectionButton(
                     state = bleState,
                     onUiEvent = { event ->
@@ -422,34 +472,34 @@ fun GamepadScreen(
                         pendingDuckEvent = event
                         enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
                     },
-                    size = 54.dp,
+                    size = 48.dp,
                     usePixelDuck = true
                 )
 
-                // Right Label: Read-only announced Bluetooth name
                 Text(
                     text = "BT: $currentBtName",
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     color = Color(0xFF81D4FA),
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.Normal
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 100.dp)
                 )
             }
 
             // Right Corner Action Buttons: Disconnect (if connected) & Advanced Button
             Row(
-                modifier = Modifier.align(Alignment.CenterEnd),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (isConnected) {
                     Button(
                         onClick = { bleServer.disconnectDevice() },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.height(34.dp)
                     ) {
-                        Text("Disconnect", fontSize = 12.sp, color = Color.White)
+                        Text("Disconnect", fontSize = 11.sp, color = Color.White)
                     }
                 }
 
@@ -457,112 +507,29 @@ fun GamepadScreen(
                     onClick = { showConnectDialog = true },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E2E3E)),
                     border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF45455D)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.height(34.dp)
                 ) {
-                    Text("Advanced", fontSize = 12.sp, color = Color.White)
+                    Text("Advanced", fontSize = 11.sp, color = Color.White)
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
-        // Center System Buttons: View, Guide, Share, Menu
-        Box(
-            modifier = Modifier.fillMaxWidth(),
-            contentAlignment = Alignment.Center
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                SystemButton("VIEW") { updateButton(BleGamepadServer.BTN_VIEW, it) }
-                SystemButton("GUIDE", isHome = true) { updateButton(BleGamepadServer.BTN_GUIDE, it) }
-                SystemButton("SHARE") { updateButton(BleGamepadServer.BTN_SHARE, it) }
-                SystemButton("MENU") { updateButton(BleGamepadServer.BTN_MENU, it) }
-            }
-        }
-
-        Spacer(modifier = Modifier.weight(1f))
-
-        // Main Controls Row:
-        // Left Column: Shoulder Touchpad (LT/LB) above Directional Touchpad & Left Thumbstick
-        // Right Column: Shoulder Touchpad (RB/RT) above Right Thumbstick & Action Touchpad (ABXY)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
-        ) {
-            // Left Column
-            Column(
-                horizontalAlignment = Alignment.Start,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                ShoulderTouchpad(
-                    side = ShoulderSide.LEFT,
-                    width = 262.5.dp,
-                    height = 75.dp,
-                    onBumperChange = { updateButton(BleGamepadServer.BTN_LB, it) },
-                    onTriggerChange = { pressed, value ->
-                        ltValue = if (pressed) value else 0f
-                    }
-                )
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.Bottom
-                ) {
-                    DirectionalTouchpad(
-                        modifier = Modifier.padding(bottom = 52.dp),
-                        size = 210.dp,
-                        onButtonsUpdated = { newMask ->
-                            updateDpadButtons(newMask)
-                        }
-                    )
-
-                    Thumbstick(
-                        label = "LS",
-                        size = 204.dp,
-                        onValueChange = { nx, ny -> leftStick = Offset(nx, ny) },
-                        onL3Change = { updateButton(BleGamepadServer.BTN_LSB, it) }
-                    )
-                }
-            }
-
-            // Right Column
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                ShoulderTouchpad(
-                    side = ShoulderSide.RIGHT,
-                    width = 262.5.dp,
-                    height = 75.dp,
-                    onBumperChange = { updateButton(BleGamepadServer.BTN_RB, it) },
-                    onTriggerChange = { pressed, value ->
-                        rtValue = if (pressed) value else 0f
-                    }
-                )
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.Bottom
-                ) {
-                    Thumbstick(
-                        label = "RS",
-                        size = 204.dp,
-                        onValueChange = { nx, ny -> rightStick = Offset(nx, ny) },
-                        onL3Change = { updateButton(BleGamepadServer.BTN_RSB, it) }
-                    )
-
-                    XboxTouchpad(
-                        modifier = Modifier.padding(bottom = 52.dp),
-                        size = 210.dp,
-                        onButtonsUpdated = { newMask ->
-                            updateFaceButtons(newMask)
-                        }
-                    )
-                }
-            }
-        }
+        // Customizable Gamepad Widget Canvas
+        GamepadLayoutCanvas(
+            layout = activeLayout,
+            isEditMode = isEditMode,
+            aggregator = aggregator,
+            repository = layoutRepo,
+            onExitEditMode = { isEditMode = false },
+            onOpenLayoutManager = { showLayoutManager = true },
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        )
     }
 }
 
@@ -592,7 +559,7 @@ fun InstructionsDialog(
                             section.heading,
                             color = Color(0xFF81D4FA),
                             fontSize = 15.sp,
-                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                            fontWeight = FontWeight.Bold
                         )
                         section.steps.forEachIndexed { index, step ->
                             Row {
@@ -623,7 +590,6 @@ fun ConnectDeviceDialog(
     val isScanning by bleServer.isScanning.collectAsState()
     val isConnected by bleServer.isConnected.collectAsState()
 
-    // Auto-close dialog after 1.5s when connected
     LaunchedEffect(isConnected) {
         if (isConnected) {
             delay(1500)
@@ -632,7 +598,6 @@ fun ConnectDeviceDialog(
     }
 
     DisposableEffect(Unit) {
-        // Automatically start discovery when popup opens
         bleServer.startDiscovery()
         onDispose {
             bleServer.stopDiscovery()
@@ -653,7 +618,6 @@ fun ConnectDeviceDialog(
                 modifier = Modifier.padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Top Action Bar with Refresh, Title, Clear Paired Hosts, Close
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -672,7 +636,7 @@ fun ConnectDeviceDialog(
                         Text(
                             text = "Bluetooth Gamepad Hosts",
                             fontSize = 14.sp,
-                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                            fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
                         Spacer(modifier = Modifier.height(3.dp))
@@ -699,7 +663,6 @@ fun ConnectDeviceDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Unified merged list: Paired hosts on top, Available nearby hosts at the end
                 val bondedAddresses = bondedDevices.map { it.address }.toSet()
                 val unbondedDiscovered = discoveredDevices.filter { !bondedAddresses.contains(it.address) }
 
@@ -714,7 +677,7 @@ fun ConnectDeviceDialog(
                                 text = "PAIRED HOSTS",
                                 fontSize = 11.sp,
                                 color = Color(0xFF90CAF9),
-                                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(top = 4.dp, bottom = 4.dp, start = 4.dp)
                             )
                         }
@@ -761,7 +724,6 @@ fun ConnectDeviceDialog(
                         }
                     }
 
-                    // Available nearby devices section
                     item {
                         Row(
                             modifier = Modifier
@@ -774,7 +736,7 @@ fun ConnectDeviceDialog(
                                 text = "AVAILABLE NEARBY (${unbondedDiscovered.size})",
                                 fontSize = 11.sp,
                                 color = Color(0xFFFFB300),
-                                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                                fontWeight = FontWeight.Bold
                             )
                             if (isScanning) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -843,240 +805,5 @@ fun ConnectDeviceDialog(
                 }
             }
         }
-    }
-}
-
-// Xbox Guide Button with authentic LED blinking frequencies and 8-bit Duck icon
-@Composable
-fun QuackGuideButton(
-    controllerState: ControllerState,
-    onShortPress: () -> Unit,
-    onLongPress: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val bleState = when (controllerState) {
-        ControllerState.OFF -> BleState.Deactivated
-        ControllerState.RECONNECTING -> BleState.Reconnecting("", 1)
-        ControllerState.PAIRING -> BleState.Pairing
-        ControllerState.CONNECTED -> BleState.Connected("")
-    }
-    DuckConnectionButton(
-        state = bleState,
-        onUiEvent = { event ->
-            when (event) {
-                is BleUiEvent.Click -> onShortPress()
-                is BleUiEvent.LongClick -> onLongPress()
-            }
-        },
-        modifier = modifier,
-        size = 54.dp,
-        usePixelDuck = true
-    )
-}
-
-// Directional Pad (D-Pad Up / Down / Left / Right)
-@Composable
-fun DPad(onButtonChange: (Int, Boolean) -> Unit) {
-    Box(
-        modifier = Modifier
-            .size(136.dp)
-            .clip(RoundedCornerShape(24.dp))
-            .background(Color(0xFF20202A)),
-        contentAlignment = Alignment.Center
-    ) {
-        // UP Button (Button 12)
-        DPadArrow("▲", Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) {
-            onButtonChange(BleGamepadServer.BTN_DPAD_UP, it)
-        }
-        // DOWN Button (Button 13)
-        DPadArrow("▼", Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) {
-            onButtonChange(BleGamepadServer.BTN_DPAD_DOWN, it)
-        }
-        // LEFT Button (Button 14)
-        DPadArrow("◀", Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) {
-            onButtonChange(BleGamepadServer.BTN_DPAD_LEFT, it)
-        }
-        // RIGHT Button (Button 15)
-        DPadArrow("▶", Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) {
-            onButtonChange(BleGamepadServer.BTN_DPAD_RIGHT, it)
-        }
-
-        // Center visual core
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(Color(0xFF282836))
-        )
-    }
-}
-
-@Composable
-fun DPadArrow(symbol: String, modifier: Modifier = Modifier, onStateChange: (Boolean) -> Unit) {
-    var isPressed by remember { mutableStateOf(false) }
-
-    Box(
-        modifier = modifier
-            .size(42.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isPressed) Color(0xFF4A90E2) else Color(0xFF2D2D3C))
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        isPressed = true
-                        onStateChange(true)
-                        tryAwaitRelease()
-                        isPressed = false
-                        onStateChange(false)
-                    }
-                )
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(symbol, color = if (isPressed) Color.White else Color(0xFFB0B0C0), fontSize = 16.sp)
-    }
-}
-
-// Face Buttons Cluster (A, B, X, Y)
-@Composable
-fun FaceButtons(
-    onA: (Boolean) -> Unit,
-    onB: (Boolean) -> Unit,
-    onX: (Boolean) -> Unit,
-    onY: (Boolean) -> Unit
-) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        ActionButton("Y", Color(0xFFFBC02D), onStateChange = onY)
-        Row(horizontalArrangement = Arrangement.spacedBy(26.dp)) {
-            ActionButton("X", Color(0xFF039BE5), onStateChange = onX)
-            ActionButton("B", Color(0xFFE53935), onStateChange = onB)
-        }
-        ActionButton("A", Color(0xFF43A047), onStateChange = onA)
-    }
-}
-
-@Composable
-fun ActionButton(label: String, activeColor: Color, onStateChange: (Boolean) -> Unit) {
-    var isPressed by remember { mutableStateOf(false) }
-
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .clip(CircleShape)
-            .background(if (isPressed) activeColor else Color(0xFF2B2B3A))
-            .border(2.dp, if (isPressed) activeColor else Color(0xFF3F3F54), CircleShape)
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        isPressed = true
-                        onStateChange(true)
-                        tryAwaitRelease()
-                        isPressed = false
-                        onStateChange(false)
-                    }
-                )
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            color = if (isPressed) Color.White else activeColor,
-            fontSize = 18.sp
-        )
-    }
-}
-
-// Bumper Button (LB, RB)
-@Composable
-fun BumperButton(label: String, onStateChange: (Boolean) -> Unit) {
-    var isPressed by remember { mutableStateOf(false) }
-
-    Box(
-        modifier = Modifier
-            .size(width = 76.dp, height = 36.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (isPressed) Color(0xFF5E6072) else Color(0xFF2E2E3C))
-            .border(1.dp, Color(0xFF424256), RoundedCornerShape(10.dp))
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        isPressed = true
-                        onStateChange(true)
-                        tryAwaitRelease()
-                        isPressed = false
-                        onStateChange(false)
-                    }
-                )
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(text = label, color = Color.White, fontSize = 13.sp)
-    }
-}
-
-// Trigger Button (LT, RT) supporting full analog pull + digital click
-@Composable
-fun TriggerButton(label: String, onTriggerChange: (Boolean, Float) -> Unit) {
-    var isPressed by remember { mutableStateOf(false) }
-
-    Box(
-        modifier = Modifier
-            .size(width = 76.dp, height = 36.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (isPressed) Color(0xFFEF6C00) else Color(0xFF372E26))
-            .border(1.dp, if (isPressed) Color(0xFFFF9800) else Color(0xFF5D4037), RoundedCornerShape(10.dp))
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        isPressed = true
-                        onTriggerChange(true, 1.0f)
-                        tryAwaitRelease()
-                        isPressed = false
-                        onTriggerChange(false, 0.0f)
-                    }
-                )
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            color = if (isPressed) Color.White else Color(0xFFFFB74D),
-            fontSize = 13.sp
-        )
-    }
-}
-
-// System buttons (Select, Start, Mode)
-@Composable
-fun SystemButton(label: String, isHome: Boolean = false, onStateChange: (Boolean) -> Unit) {
-    var isPressed by remember { mutableStateOf(false) }
-
-    Box(
-        modifier = Modifier
-            .size(width = if (isHome) 46.dp else 50.dp, height = 30.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isPressed) Color(0xFF7E57C2) else Color(0xFF2B2836))
-            .border(1.dp, Color(0xFF453F57), RoundedCornerShape(8.dp))
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        isPressed = true
-                        onStateChange(true)
-                        tryAwaitRelease()
-                        isPressed = false
-                        onStateChange(false)
-                    }
-                )
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            color = Color.LightGray,
-            fontSize = 10.sp
-        )
     }
 }

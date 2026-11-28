@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
@@ -25,12 +24,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.example.btgamepad.PixelDuckIcon
+import com.example.btgamepad.layout.LayoutRepository
 import com.example.btgamepad.overlay.GamepadOverlayService
 import rikka.shizuku.Shizuku
 
@@ -111,6 +112,9 @@ fun OverlayDashboard(
     val prefs = remember {
         context.getSharedPreferences(GamepadOverlayService.PREFS_NAME, Context.MODE_PRIVATE)
     }
+    val layoutRepo = remember { LayoutRepository.getInstance(context) }
+    val layoutsDoc by layoutRepo.document.collectAsState()
+    val activeLayout = layoutsDoc.activeLayout()
 
     val isRunning by GamepadOverlayService.isRunning.collectAsState()
 
@@ -125,15 +129,7 @@ fun OverlayDashboard(
     var overlayOpacity by remember {
         mutableFloatStateOf(prefs.getFloat(GamepadOverlayService.KEY_OPACITY, 0.70f))
     }
-    var showDpad by remember {
-        mutableStateOf(prefs.getBoolean(GamepadOverlayService.KEY_SHOW_DPAD, true))
-    }
-    var showRs by remember {
-        mutableStateOf(prefs.getBoolean(GamepadOverlayService.KEY_SHOW_RS, true))
-    }
-    var showShoulders by remember {
-        mutableStateOf(prefs.getBoolean(GamepadOverlayService.KEY_SHOW_SHOULDERS, true))
-    }
+    var showLayoutManager by remember { mutableStateOf(false) }
 
     fun refreshStates() {
         canDrawOverlays = Settings.canDrawOverlays(context)
@@ -157,6 +153,14 @@ fun OverlayDashboard(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    if (showLayoutManager) {
+        LayoutManagerDialog(
+            repository = layoutRepo,
+            onDismiss = { showLayoutManager = false },
+            onEnterEditMode = { onModeChange(AppMode.BLUETOOTH) }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -169,12 +173,10 @@ fun OverlayDashboard(
                 .padding(bottom = 6.dp),
             contentAlignment = Alignment.Center
         ) {
-            // Left: Mode Switcher
             Box(modifier = Modifier.align(Alignment.CenterStart)) {
                 ModeToggleSwitch(currentMode = currentMode, onModeChange = onModeChange)
             }
 
-            // Center: Header
             Row(
                 modifier = Modifier.align(Alignment.Center),
                 verticalAlignment = Alignment.CenterVertically,
@@ -189,7 +191,6 @@ fun OverlayDashboard(
                 )
             }
 
-            // Right: Running Status Indicator
             Row(
                 modifier = Modifier.align(Alignment.CenterEnd),
                 verticalAlignment = Alignment.CenterVertically,
@@ -240,7 +241,6 @@ fun OverlayDashboard(
                         fontWeight = FontWeight.Bold
                     )
 
-                    // 1. Shizuku / uinput Check
                     StatusCard(
                         title = "1. Shizuku Subsystem (/dev/uinput)",
                         status = when {
@@ -277,7 +277,6 @@ fun OverlayDashboard(
                         }
                     )
 
-                    // 2. Overlay Permission Check
                     StatusCard(
                         title = "2. Floating Overlay Window",
                         status = if (canDrawOverlays) StatusType.OK else StatusType.WARNING,
@@ -292,7 +291,6 @@ fun OverlayDashboard(
                         }
                     )
 
-                    // 3. Battery Optimization Check
                     StatusCard(
                         title = "3. Background Execution",
                         status = if (isBatteryOptIgnored) StatusType.OK else StatusType.INFO,
@@ -312,14 +310,14 @@ fun OverlayDashboard(
                     )
 
                     Text(
-                        text = "• Discrete floating islands allow all unhandled game touches to pass through directly with zero input lag.",
+                        text = "• Discrete floating islands mirror your active customizable layout and pass unhandled touches through to the game.",
                         fontSize = 11.sp,
                         color = Color(0xFF9090A0)
                     )
                 }
             }
 
-            // Right Column: Controls Configuration & Big Launch Button
+            // Right Column: Layout Selection, Opacity & Launch
             Surface(
                 color = Color(0xFF1E1E2A),
                 shape = RoundedCornerShape(12.dp),
@@ -363,56 +361,68 @@ fun OverlayDashboard(
                             )
                         }
 
-                        // Island Inclusions
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Enabled Controls", color = Color(0xFFB0B0C0), fontSize = 11.sp)
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                        // Active Layout Card
+                        Surface(
+                            color = Color(0xFF262636),
+                            shape = RoundedCornerShape(10.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF38384C)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("Directional Pad (D-Pad)", color = Color.White, fontSize = 12.sp)
-                                Switch(
-                                    checked = showDpad,
-                                    onCheckedChange = {
-                                        showDpad = it
-                                        prefs.edit().putBoolean(GamepadOverlayService.KEY_SHOW_DPAD, it).apply()
-                                    },
-                                    modifier = Modifier.height(24.dp)
-                                )
-                            }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Active Layout", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+                                        Text(
+                                            text = "${activeLayout.name} (${activeLayout.widgets.size} widgets)",
+                                            color = Color.White,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        OutlinedButton(
+                                            onClick = { showLayoutManager = true },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(30.dp)
+                                        ) {
+                                            Text("Manage", fontSize = 11.sp, color = Color(0xFF00E5FF))
+                                        }
+                                    }
+                                }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Right Thumbstick (RS)", color = Color.White, fontSize = 12.sp)
-                                Switch(
-                                    checked = showRs,
-                                    onCheckedChange = {
-                                        showRs = it
-                                        prefs.edit().putBoolean(GamepadOverlayService.KEY_SHOW_RS, it).apply()
-                                    },
-                                    modifier = Modifier.height(24.dp)
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Shoulders (LB/LT, RB/RT)", color = Color.White, fontSize = 12.sp)
-                                Switch(
-                                    checked = showShoulders,
-                                    onCheckedChange = {
-                                        showShoulders = it
-                                        prefs.edit().putBoolean(GamepadOverlayService.KEY_SHOW_SHOULDERS, it).apply()
-                                    },
-                                    modifier = Modifier.height(24.dp)
-                                )
+                                // Quick layout switcher chips
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    layoutsDoc.layouts.take(4).forEach { layoutItem ->
+                                        val selected = layoutItem.id == activeLayout.id
+                                        Surface(
+                                            color = if (selected) Color(0xFF00E5FF) else Color(0xFF32344A),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.clickable { layoutRepo.selectLayout(layoutItem.id) }
+                                        ) {
+                                            Text(
+                                                text = layoutItem.name,
+                                                color = if (selected) Color.Black else Color.White,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -472,7 +482,6 @@ fun OverlayDashboard(
                                     val intent = Intent(context, GamepadOverlayService::class.java)
                                     ContextCompat.startForegroundService(context, intent)
 
-                                    // Minimize activity so overlay floats right over current game
                                     (context as? Activity)?.moveTaskToBack(true)
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00C853)),

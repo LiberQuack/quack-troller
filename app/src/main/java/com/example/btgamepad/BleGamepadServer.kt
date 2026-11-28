@@ -409,6 +409,39 @@ class BleGamepadServer(private val context: Context) {
     // Hosts that enabled notifications on the HID Input Report, keyed by address. Other GATT
     // clients of the phone (smart glasses, watches...) never subscribe to it and must be ignored.
     private val hidHosts = ConcurrentHashMap<String, BluetoothDevice>()
+    @Volatile
+    private var candidateHostAddress: String? = null
+    @Volatile
+    private var servicesReady = false
+
+    private fun isKnownOrPairingHost(device: BluetoothDevice?): Boolean {
+        if (device == null) return false
+        if (hidHosts.containsKey(device.address)) return true
+        if (device.address.equals(candidateHostAddress, ignoreCase = true)) return true
+        if (device.address.equals(lastConnectedAddress, ignoreCase = true)) return true
+        return device.bondState != BluetoothDevice.BOND_BONDED &&
+            (isPairingActive || stateMachine.currentState is BleState.Pairing || stateMachine.currentState is BleState.PairingBonding)
+    }
+
+    private fun promoteToCandidateHost(device: BluetoothDevice) {
+        if (hidHosts.isNotEmpty() && !hidHosts.containsKey(device.address)) return
+        val changed = !device.address.equals(candidateHostAddress, ignoreCase = true)
+        candidateHostAddress = device.address
+        connectedDevice = device
+        stateTimeoutJob?.cancel()
+        if (changed) {
+            DebugLogManager.i(TAG, "HID activity from ${device.name ?: device.address} -> promoted to candidate host")
+            try { gattServer?.connect(device, false) } catch (_: Exception) {}
+        }
+        if (clientGatt == null && device.bondState == BluetoothDevice.BOND_BONDED) {
+            try {
+                DebugLogManager.i(TAG, "Initiating client loopback connectGatt to ${device.address} to request HIGH priority")
+                clientGatt = device.connectGatt(context, false, clientGattCallback, BluetoothDevice.TRANSPORT_LE)
+            } catch (e: Exception) {
+                DebugLogManager.w(TAG, "client loopback connectGatt failed: ${e.message}")
+            }
+        }
+    }
 
     // Stale-key reconnect loop detection, keyed by host address
     private val unbondedLinkOpenedAt = ConcurrentHashMap<String, Long>()
@@ -732,8 +765,8 @@ class BleGamepadServer(private val context: Context) {
                     if (_controllerState.value == ControllerState.OFF) {
                         return
                     }
-                    if (hidHosts.isNotEmpty() && hidHosts.keys.none { it == device?.address }) {
-                        DebugLogManager.i(TAG, "ACL drop of $devName is not the HID host, keeping the host session")
+                    if (!isKnownOrPairingHost(device)) {
+                        DebugLogManager.d(TAG, "Ignoring ACL disconnect from non-HID device $devName")
                         return
                     }
 
@@ -787,12 +820,14 @@ class BleGamepadServer(private val context: Context) {
     private var onGattReadyAction: (() -> Unit)? = null
 
     private fun ensureGattServer(onReady: (() -> Unit)? = null) {
-        if (gattServer != null && inputReportChar != null) {
+        if (gattServer != null && inputReportChar != null && servicesReady) {
             onReady?.invoke()
             return
         }
         onGattReadyAction = onReady
-        setupGattServer()
+        if (gattServer == null) {
+            setupGattServer()
+        }
     }
 
     private val gattCallback = object : BluetoothGattServerCallback() {
@@ -807,6 +842,7 @@ class BleGamepadServer(private val context: Context) {
                     DebugLogManager.w(TAG, "gattServer.addService returned false for ${nextService.uuid}")
                 }
             } else {
+                servicesReady = true
                 DebugLogManager.i(TAG, "All BLE GATT services registered successfully.")
                 val cb = onGattReadyAction
                 onGattReadyAction = null
@@ -824,6 +860,10 @@ class BleGamepadServer(private val context: Context) {
             DebugLogManager.i(TAG, "GATT onConnectionStateChange: device=$devInfo, status=$status, newState=$newState")
 
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                if (!isKnownOrPairingHost(device)) {
+                    DebugLogManager.d(TAG, "Ignoring GATT status=$status from non-HID device $devInfo")
+                    return
+                }
                 DebugLogManager.w(TAG, "GATT connection failure status=$status for $devInfo")
                 val addr = device?.address
                 if (addr != null && (status == 133 || status == 19 || status == 5 || status == 8)) {
@@ -857,7 +897,12 @@ class BleGamepadServer(private val context: Context) {
                         DebugLogManager.i(TAG, "GATT link from $devInfo ignored: a HID host is already connected")
                         return
                     }
+                    if (!isKnownOrPairingHost(device)) {
+                        DebugLogManager.d(TAG, "Ignoring passive GATT link from bonded non-HID device $devInfo")
+                        return
+                    }
 
+                    candidateHostAddress = device?.address
                     device?.let { onConnectionAttempt(it) }
                     stateTimeoutJob?.cancel()
                     connectedDevice = device
@@ -890,13 +935,15 @@ class BleGamepadServer(private val context: Context) {
                     }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    DebugLogManager.i(TAG, "BLE GATT DISCONNECTED: $devInfo")
                     device?.let { trackStaleKeyDrop(it) }
                     val wasHost = device != null && hidHosts.remove(device.address) != null
-                    if (!wasHost && hidHosts.isNotEmpty()) {
-                        DebugLogManager.i(TAG, "$devInfo is not the HID host, keeping the host session")
+                    val wasCandidate = device != null && device.address.equals(candidateHostAddress, ignoreCase = true)
+                    if (!wasHost && !wasCandidate) {
+                        DebugLogManager.d(TAG, "Ignoring GATT disconnect from non-HID device $devInfo")
                         return
                     }
+                    if (wasCandidate) candidateHostAddress = null
+                    DebugLogManager.i(TAG, "BLE GATT DISCONNECTED: $devInfo")
                     val gattToDisconnect = clientGatt
                     if (gattToDisconnect != null) {
                         try {
@@ -938,8 +985,10 @@ class BleGamepadServer(private val context: Context) {
             val uuid = characteristic?.uuid
             DebugLogManager.d(TAG, "onCharacteristicReadRequest: uuid=$uuid, offset=$offset")
 
-            if (device != null && _controllerState.value != ControllerState.OFF && hidHosts.isEmpty()) {
-                connectedDevice = device
+            if (device != null && _controllerState.value != ControllerState.OFF && hidHosts.isEmpty() &&
+                (uuid == UUID_CHAR_REPORT_MAP || uuid == UUID_CHAR_HID_INFO || uuid == UUID_CHAR_REPORT || uuid == UUID_CHAR_PROTO_MODE)
+            ) {
+                promoteToCandidateHost(device)
                 if (device.bondState == BluetoothDevice.BOND_BONDED && _controllerState.value != ControllerState.CONNECTED) {
                     val name = device.name ?: device.address
                     _connectionStatus.value = "Connecting: $name"
@@ -1041,6 +1090,7 @@ class BleGamepadServer(private val context: Context) {
                     DebugLogManager.i(TAG, "${device.name ?: device.address} unsubscribed from the input report")
                     return
                 }
+                promoteToCandidateHost(device)
                 hidHosts[device.address] = device
                 staleKeyDrops.remove(device.address)
                 stateTimeoutJob?.cancel()
@@ -1051,6 +1101,7 @@ class BleGamepadServer(private val context: Context) {
                 val name = device.name ?: device.address
                 _connectionStatus.value = "Connected: $name"
                 updateLastConnected(device)
+                stopAdvertising()
                 stateMachine.onSystemEvent(BleSystemEvent.ConnectionSuccess(device.address))
                 DebugLogManager.i(TAG, "GATT descriptor armed by $name -> handshake complete, CONNECTED")
             }
@@ -1222,6 +1273,8 @@ class BleGamepadServer(private val context: Context) {
         inputReportChar = null
         outputReportChar = null
 
+        servicesReady = false
+        candidateHostAddress = null
         connectedDevice = null
         hidHosts.clear()
         _isConnected.value = false
@@ -1245,6 +1298,7 @@ class BleGamepadServer(private val context: Context) {
     private val pendingServicesQueue = ConcurrentLinkedQueue<BluetoothGattService>()
 
     private fun setupGattServer() {
+        servicesReady = false
         try {
             gattServer?.clearServices()
             gattServer?.close()
@@ -1649,31 +1703,25 @@ class BleGamepadServer(private val context: Context) {
         stopDiscovery()
 
         val dev = connectedDevice
+        val hostClients = (hidHosts.values + listOfNotNull(dev)).distinctBy { it.address }
         connectedDevice = null
+        candidateHostAddress = null
+        servicesReady = false
         hidHosts.clear()
 
-        val allClients = mutableSetOf<BluetoothDevice>()
-        if (dev != null) allClients.add(dev)
         try {
-            allClients.addAll(bluetoothManager.getConnectedDevices(BluetoothProfile.GATT_SERVER))
+            clientGatt?.disconnect()
+            clientGatt?.close()
         } catch (_: Exception) {}
-        try {
-            allClients.addAll(bluetoothManager.getConnectedDevices(BluetoothProfile.GATT))
-        } catch (_: Exception) {}
+        clientGatt = null
 
-        for (client in allClients) {
+        for (client in hostClients) {
             try {
                 gattServer?.cancelConnection(client)
             } catch (e: Exception) {
                 DebugLogManager.w(TAG, "cancelConnection exception: ${e.message}")
             }
             disconnectAudioProfiles(client)
-        }
-        if (dev != null) {
-            disconnectAudioProfiles(dev)
-        }
-        getBondedDevices().forEach { bDev ->
-            disconnectAudioProfiles(bDev)
         }
 
         try {
@@ -1734,6 +1782,7 @@ class BleGamepadServer(private val context: Context) {
 
     fun connectToDevice(targetDevice: BluetoothDevice): Boolean {
         stopDiscovery()
+        candidateHostAddress = targetDevice.address
         _controllerState.value = ControllerState.RECONNECTING
         _connectionStatus.value = "Advertising for: ${targetDevice.name ?: targetDevice.address}"
 

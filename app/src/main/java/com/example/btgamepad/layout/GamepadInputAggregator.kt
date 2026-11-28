@@ -1,0 +1,112 @@
+package com.example.btgamepad.layout
+
+data class WidgetInputContribution(
+    val buttonsMask: Int = 0,
+    val lx: Float = 0f,
+    val ly: Float = 0f,
+    val rx: Float = 0f,
+    val ry: Float = 0f,
+    val lt: Float = 0f,
+    val rt: Float = 0f
+) {
+    companion object {
+        fun fromInputs(inputs: Collection<GamepadInput>): WidgetInputContribution {
+            var mask = 0
+            var lt = 0f
+            var rt = 0f
+            for (input in inputs) {
+                if (input.isLeftTrigger) {
+                    lt = 1f
+                } else if (input.isRightTrigger) {
+                    rt = 1f
+                } else {
+                    mask = mask or input.buttonMask
+                }
+            }
+            return WidgetInputContribution(buttonsMask = mask, lt = lt, rt = rt)
+        }
+
+        fun fromSingleInput(input: GamepadInput?, pressed: Boolean): WidgetInputContribution {
+            if (!pressed || input == null) return WidgetInputContribution()
+            return fromInputs(listOf(input))
+        }
+    }
+}
+
+data class AggregatedGamepadState(
+    val buttons: Int = 0,
+    val lx: Float = 0f,
+    val ly: Float = 0f,
+    val rx: Float = 0f,
+    val ry: Float = 0f,
+    val lt: Float = 0f,
+    val rt: Float = 0f
+)
+
+/**
+ * Combines per-widget input contributions so multiple widgets mapped to the same
+ * button, stick, or trigger never clobber each other.
+ */
+class GamepadInputAggregator(
+    private val onStateChanged: (AggregatedGamepadState) -> Unit
+) {
+    private val contributions = linkedMapOf<String, WidgetInputContribution>()
+    private var lastDispatched: AggregatedGamepadState = AggregatedGamepadState()
+
+    @Synchronized
+    fun updateWidget(widgetId: String, contribution: WidgetInputContribution) {
+        if (contribution == WidgetInputContribution()) {
+            contributions.remove(widgetId)
+        } else {
+            contributions[widgetId] = contribution
+        }
+        recomputeAndDispatch()
+    }
+
+    @Synchronized
+    fun removeWidget(widgetId: String) {
+        if (contributions.remove(widgetId) != null) {
+            recomputeAndDispatch()
+        }
+    }
+
+    @Synchronized
+    fun clearAll() {
+        contributions.clear()
+        recomputeAndDispatch()
+    }
+
+    private fun recomputeAndDispatch() {
+        var buttons = 0
+        var lx = 0f
+        var ly = 0f
+        var rx = 0f
+        var ry = 0f
+        var lt = 0f
+        var rt = 0f
+
+        for (c in contributions.values) {
+            buttons = buttons or c.buttonsMask
+            lx += c.lx
+            ly += c.ly
+            rx += c.rx
+            ry += c.ry
+            if (c.lt > lt) lt = c.lt
+            if (c.rt > rt) rt = c.rt
+        }
+
+        val next = AggregatedGamepadState(
+            buttons = buttons,
+            lx = lx.coerceIn(-1f, 1f),
+            ly = ly.coerceIn(-1f, 1f),
+            rx = rx.coerceIn(-1f, 1f),
+            ry = ry.coerceIn(-1f, 1f),
+            lt = lt.coerceIn(0f, 1f),
+            rt = rt.coerceIn(0f, 1f)
+        )
+        if (next != lastDispatched) {
+            lastDispatched = next
+            onStateChanged(next)
+        }
+    }
+}

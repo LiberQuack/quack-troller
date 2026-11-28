@@ -22,8 +22,21 @@
             <div class="header-left">
                 <div class="mode-badge">
                     <span>🌐</span>
-                    <span>DESKTOP WEB</span>
+                    <span>WEB</span>
                 </div>
+                <button id="layout-picker-btn" class="icon-button" title="Manage Layouts">
+                    <span>📐</span>
+                    <span id="active-layout-name">Default</span>
+                    <span>▾</span>
+                </button>
+                <button id="edit-layout-btn" class="icon-button" title="Edit Layout">
+                    <span>✏️</span>
+                    <span id="edit-layout-label">Edit</span>
+                </button>
+                <button id="sync-layout-btn" class="icon-button" title="Sync Layouts with Host">
+                    <span>🔄</span>
+                    <span id="sync-status-label">Sync</span>
+                </button>
             </div>
 
             <div class="header-center">
@@ -50,38 +63,22 @@
             </div>
         </header>
 
-        <!-- Center System Buttons (VIEW, GUIDE, SHARE, MENU) -->
-        <div id="system-bar">
-            <button class="system-btn" id="btn-view" data-bit="10">VIEW</button>
-            <button class="system-btn" id="btn-guide" data-bit="12">GUIDE</button>
-            <button class="system-btn" id="btn-share" data-bit="15">SHARE</button>
-            <button class="system-btn" id="btn-menu" data-bit="11">MENU</button>
+        <!-- Dynamic Customizable Widget Canvas -->
+        <main id="controls-area"></main>
+
+        <!-- Floating Editor Toolbar (shown in Edit Mode) -->
+        <div id="editor-toolbar" class="hidden">
+            <span id="editor-toolbar-title">Editing: Default</span>
+            <button id="btn-add-widget" class="toolbar-btn primary">+ Add</button>
+            <button id="btn-reset-layout" class="toolbar-btn warn">↺ Reset</button>
+            <button id="btn-open-layouts" class="toolbar-btn">Layouts</button>
+            <button id="btn-done-edit" class="toolbar-btn success">✓ Done</button>
         </div>
+    </div>
 
-        <!-- Main Gamepad Controls -->
-        <main id="controls-area">
-            <!-- Left Column: Shoulder (LT/LB) above D-Pad & Left Stick -->
-            <section class="controller-column left-column">
-                <canvas id="shoulder-left" class="shoulder-touchpad" width="260" height="72"></canvas>
-                <div class="lower-controls-row">
-                    <canvas id="dpad-touchpad" class="touchpad-widget" width="210" height="210"></canvas>
-                    <div id="left-stick" class="thumbstick-widget">
-                        <div id="left-stick-nub" class="thumbstick-nub">LS</div>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Right Column: Shoulder (RB/RT) above Right Stick & Action Touchpad (ABXY) -->
-            <section class="controller-column right-column">
-                <canvas id="shoulder-right" class="shoulder-touchpad" width="260" height="72"></canvas>
-                <div class="lower-controls-row">
-                    <div id="right-stick" class="thumbstick-widget">
-                        <div id="right-stick-nub" class="thumbstick-nub">RS</div>
-                    </div>
-                    <canvas id="action-touchpad" class="touchpad-widget" width="210" height="210"></canvas>
-                </div>
-            </section>
-        </main>
+    <!-- Modal Backdrop & Dialog Container -->
+    <div id="modal-backdrop" class="hidden">
+        <div id="modal-card"></div>
     </div>
 
     <script src="gamepad.js"></script>

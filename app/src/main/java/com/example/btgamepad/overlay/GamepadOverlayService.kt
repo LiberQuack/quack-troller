@@ -40,25 +40,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
-import com.example.btgamepad.BleGamepadServer
 import com.example.btgamepad.DebugLogManager
-import com.example.btgamepad.DirectionalTouchpad
 import com.example.btgamepad.IGamepadInputService
 import com.example.btgamepad.MainActivity
 import com.example.btgamepad.PixelDuckIcon
 import com.example.btgamepad.R
-import com.example.btgamepad.ShoulderSide
-import com.example.btgamepad.ShoulderTouchpad
-import com.example.btgamepad.Thumbstick
-import com.example.btgamepad.XboxTouchpad
+import com.example.btgamepad.layout.*
 import com.example.btgamepad.service.GamepadUserService
+import com.example.btgamepad.widgets.RenderGamepadWidget
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import rikka.shizuku.Shizuku
+import kotlin.math.roundToInt
 
 class GamepadOverlayService : Service() {
 
@@ -73,9 +72,6 @@ class GamepadOverlayService : Service() {
 
         const val PREFS_NAME = "gamepad_overlay_prefs"
         const val KEY_OPACITY = "overlay_opacity"
-        const val KEY_SHOW_DPAD = "show_dpad"
-        const val KEY_SHOW_RS = "show_rs"
-        const val KEY_SHOW_SHOULDERS = "show_shoulders"
 
         var instance: GamepadOverlayService? = null
             private set
@@ -85,7 +81,9 @@ class GamepadOverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var prefs: SharedPreferences
+    private lateinit var layoutRepository: LayoutRepository
     private val overlayHost = OverlayComposeHost()
+    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     private var virtualGamepadService: IGamepadInputService? = null
     private var isUserServiceBound = false
@@ -103,15 +101,29 @@ class GamepadOverlayService : Service() {
     private var triggerLt = 0
     private var triggerRt = 0
 
-    private data class Island(
-        val key: String,
+    private val aggregator = GamepadInputAggregator { state ->
+        injectReport(
+            buttons = state.buttons,
+            lx = (state.lx * 32767f).toInt().coerceIn(-32768, 32767),
+            ly = (state.ly * 32767f).toInt().coerceIn(-32768, 32767),
+            rx = (state.rx * 32767f).toInt().coerceIn(-32768, 32767),
+            ry = (state.ry * 32767f).toInt().coerceIn(-32768, 32767),
+            lt = (state.lt * 1023f).toInt().coerceIn(0, 1023),
+            rt = (state.rt * 1023f).toInt().coerceIn(0, 1023)
+        )
+    }
+
+    private data class WidgetIsland(
+        val widgetId: String,
+        val configState: MutableState<WidgetConfig>,
         val view: ComposeView,
-        val params: WindowManager.LayoutParams,
-        val defaultX: Int,
-        val defaultY: Int
+        val params: WindowManager.LayoutParams
     )
 
-    private val islands = mutableListOf<Island>()
+    private var anchorIsland: Pair<ComposeView, WindowManager.LayoutParams>? = null
+    private val widgetIslands = linkedMapOf<String, WidgetIsland>()
+    private var currentLayoutId: String = ""
+    private var isLocalDragCommit = false
 
     private val shizukuArgs by lazy {
         Shizuku.UserServiceArgs(
@@ -153,14 +165,8 @@ class GamepadOverlayService : Service() {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_OFF -> {
-                    DebugLogManager.d("GamepadOverlayService", "Screen OFF received")
-                    overlayHost.onScreenOff()
-                }
-                Intent.ACTION_SCREEN_ON -> {
-                    DebugLogManager.d("GamepadOverlayService", "Screen ON received")
-                    overlayHost.onScreenOn()
-                }
+                Intent.ACTION_SCREEN_OFF -> overlayHost.onScreenOff()
+                Intent.ACTION_SCREEN_ON -> overlayHost.onScreenOn()
             }
         }
     }
@@ -172,12 +178,23 @@ class GamepadOverlayService : Service() {
         _isRunning.value = true
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        layoutRepository = LayoutRepository.getInstance(applicationContext)
         overlayOpacity.value = prefs.getFloat(KEY_OPACITY, 0.70f)
 
         startPlatformForeground()
         registerScreenReceiver()
         bindShizukuSubsystem()
-        createFloatingIslands()
+        createAnchorIsland()
+
+        serviceScope.launch {
+            layoutRepository.document.collect { doc ->
+                if (isLocalDragCommit) {
+                    isLocalDragCommit = false
+                    return@collect
+                }
+                syncWidgetIslandsWithLayout(doc.activeLayout())
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -227,9 +244,14 @@ class GamepadOverlayService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         DebugLogManager.i("GamepadOverlayService", "Configuration changed, adjusting island bounds")
-        val (screenW, screenH) = getScreenSize()
-        for (island in islands) {
-            clampAndUpdateIsland(island, screenW, screenH)
+        syncWidgetIslandsWithLayout(layoutRepository.activeLayout())
+        anchorIsland?.let { (view, params) ->
+            val (screenW, screenH) = getScreenSize()
+            params.x = params.x.coerceIn(-(screenW / 2), screenW / 2)
+            params.y = params.y.coerceIn(0, (screenH - 60).coerceAtLeast(0))
+            try {
+                windowManager.updateViewLayout(view, params)
+            } catch (_: Exception) {}
         }
     }
 
@@ -239,6 +261,8 @@ class GamepadOverlayService : Service() {
         instance = null
         activeVirtualGamepadService = null
         _isRunning.value = false
+        serviceScope.cancel()
+        aggregator.clearAll()
 
         try {
             unregisterReceiver(screenReceiver)
@@ -246,14 +270,19 @@ class GamepadOverlayService : Service() {
 
         overlayHost.destroy()
 
-        for (island in islands) {
+        widgetIslands.values.forEach { island ->
             try {
                 windowManager.removeViewImmediate(island.view)
-            } catch (e: Exception) {
-                DebugLogManager.e("GamepadOverlayService", "Failed to remove window ${island.key}", e)
-            }
+            } catch (_: Exception) {}
         }
-        islands.clear()
+        widgetIslands.clear()
+
+        anchorIsland?.let { (view, _) ->
+            try {
+                windowManager.removeViewImmediate(view)
+            } catch (_: Exception) {}
+        }
+        anchorIsland = null
 
         if (isUserServiceBound) {
             try {
@@ -348,7 +377,6 @@ class GamepadOverlayService : Service() {
         }
     }
 
-    // Input dispatch to kernel via Shizuku AIDL
     @Synchronized
     private fun dispatchInputState() {
         try {
@@ -366,63 +394,17 @@ class GamepadOverlayService : Service() {
         }
     }
 
-    @Synchronized
-    private fun setButton(mask: Int, pressed: Boolean) {
-        buttonsMask = if (pressed) buttonsMask or mask else buttonsMask and mask.inv()
-        dispatchInputState()
-    }
-
-    @Synchronized
-    private fun updateFaceButtons(activeMask: Int) {
-        val faceMask = BleGamepadServer.BTN_A or BleGamepadServer.BTN_B or BleGamepadServer.BTN_X or BleGamepadServer.BTN_Y
-        buttonsMask = (buttonsMask and faceMask.inv()) or (activeMask and faceMask)
-        dispatchInputState()
-    }
-
-    @Synchronized
-    private fun updateDpadButtons(activeMask: Int) {
-        val dpadMask = BleGamepadServer.BTN_DPAD_UP or BleGamepadServer.BTN_DPAD_DOWN or BleGamepadServer.BTN_DPAD_LEFT or BleGamepadServer.BTN_DPAD_RIGHT
-        buttonsMask = (buttonsMask and dpadMask.inv()) or (activeMask and dpadMask)
-        dispatchInputState()
-    }
-
-    @Synchronized
-    private fun updateLeftStick(nx: Float, ny: Float) {
-        stickLx = (nx * 32767f).toInt().coerceIn(-32768, 32767)
-        stickLy = (ny * 32767f).toInt().coerceIn(-32768, 32767)
-        dispatchInputState()
-    }
-
-    @Synchronized
-    private fun updateRightStick(nx: Float, ny: Float) {
-        stickRx = (nx * 32767f).toInt().coerceIn(-32768, 32767)
-        stickRy = (ny * 32767f).toInt().coerceIn(-32768, 32767)
-        dispatchInputState()
-    }
-
-    @Synchronized
-    private fun updateLeftTrigger(value: Float) {
-        triggerLt = (value * 1023f).toInt().coerceIn(0, 1023)
-        dispatchInputState()
-    }
-
-    @Synchronized
-    private fun updateRightTrigger(value: Float) {
-        triggerRt = (value * 1023f).toInt().coerceIn(0, 1023)
-        dispatchInputState()
-    }
-
     private fun createBaseLayoutParams(widthPx: Int, heightPx: Int, gravity: Int): WindowManager.LayoutParams {
         return WindowManager.LayoutParams(
             widthPx,
             heightPx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
-                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             this.gravity = gravity
@@ -432,9 +414,9 @@ class GamepadOverlayService : Service() {
         }
     }
 
-    private fun dpToPx(dp: Float): Int {
-        return (dp * resources.displayMetrics.density).toInt()
-    }
+    private fun dpToPx(dp: Float): Int = (dp * resources.displayMetrics.density).roundToInt()
+
+    private fun pxToDp(px: Int): Dp = (px / resources.displayMetrics.density).dp
 
     private fun getScreenSize(): Pair<Int, Int> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -446,245 +428,176 @@ class GamepadOverlayService : Service() {
         }
     }
 
-    private fun handleIslandDrag(island: Island, dx: Float, dy: Float) {
+    private fun computeWidgetBoxPx(widget: WidgetConfig, screenW: Int, screenH: Int): Pair<Int, Int> {
+        // Reserve ~54dp top space equivalent to MainActivity header bar for clean proportions
+        val usableH = (screenH - dpToPx(56f)).coerceAtLeast((screenH * 0.80f).toInt())
+        val rawH = (widget.heightRatio * usableH).roundToInt().coerceAtLeast(dpToPx(32f))
+        val rawW = (widget.widthRatio * usableH).roundToInt().coerceAtLeast(dpToPx(32f))
+        val w = if (widget.keepsSquareAspect()) minOf(rawW, rawH).coerceAtMost(screenW) else rawW.coerceAtMost(screenW)
+        val h = if (widget.keepsSquareAspect()) w else rawH.coerceAtMost(screenH)
+        return Pair(w, h)
+    }
+
+    private fun computeWidgetWindowBounds(widget: WidgetConfig): IntArray {
         val (screenW, screenH) = getScreenSize()
+        val (wPx, hPx) = computeWidgetBoxPx(widget, screenW, screenH)
+        val pad = dpToPx(12f)
+        val winW = wPx + pad * 2
+        val winH = hPx + pad * 2
 
-        val newX = if ((island.params.gravity and Gravity.END) == Gravity.END) {
-            island.params.x - dx.toInt()
-        } else {
-            island.params.x + dx.toInt()
-        }
-
-        val newY = if ((island.params.gravity and Gravity.BOTTOM) == Gravity.BOTTOM) {
-            island.params.y - dy.toInt()
-        } else {
-            island.params.y + dy.toInt()
-        }
-
-        val maxX = (screenW - island.params.width).coerceAtLeast(0)
-        val maxY = (screenH - island.params.height).coerceAtLeast(0)
-
-        island.params.x = newX.coerceIn(0, maxX)
-        island.params.y = newY.coerceIn(0, maxY)
-
-        windowManager.updateViewLayout(island.view, island.params)
-        prefs.edit()
-            .putInt("${island.key}_x", island.params.x)
-            .putInt("${island.key}_y", island.params.y)
-            .apply()
+        val topOffset = dpToPx(48f)
+        val availX = (screenW - wPx).coerceAtLeast(0)
+        val availY = (screenH - topOffset - hPx).coerceAtLeast(0)
+        val x = (widget.x * availX - pad).roundToInt().coerceIn(0, (screenW - winW).coerceAtLeast(0))
+        val y = (topOffset + widget.y * availY - pad).roundToInt().coerceIn(0, (screenH - winH).coerceAtLeast(0))
+        return intArrayOf(x, y, winW, winH, wPx, hPx)
     }
 
-    private fun clampAndUpdateIsland(island: Island, screenW: Int, screenH: Int) {
-        val maxX = (screenW - island.params.width).coerceAtLeast(0)
-        val maxY = (screenH - island.params.height).coerceAtLeast(0)
-        island.params.x = island.params.x.coerceIn(0, maxX)
-        island.params.y = island.params.y.coerceIn(0, maxY)
-        windowManager.updateViewLayout(island.view, island.params)
-    }
+    private fun syncWidgetIslandsWithLayout(layout: GamepadLayout) {
+        if (currentLayoutId != layout.id) {
+            aggregator.clearAll()
+            currentLayoutId = layout.id
+        }
 
-    private fun resetAllPositions() {
-        val (screenW, screenH) = getScreenSize()
-        for (island in islands) {
-            island.params.x = island.defaultX
-            island.params.y = island.defaultY
-            clampAndUpdateIsland(island, screenW, screenH)
-            prefs.edit()
-                .putInt("${island.key}_x", island.defaultX)
-                .putInt("${island.key}_y", island.defaultY)
-                .apply()
+        val desiredIds = layout.widgets.map { it.id }.toSet()
+        // Remove islands no longer in layout
+        val toRemove = widgetIslands.keys.filterNot { it in desiredIds }
+        for (id in toRemove) {
+            widgetIslands.remove(id)?.let { island ->
+                aggregator.removeWidget(id)
+                try {
+                    windowManager.removeViewImmediate(island.view)
+                } catch (_: Exception) {}
+            }
+        }
+
+        // Update existing or add new
+        for (widget in layout.widgets) {
+            val bounds = computeWidgetWindowBounds(widget)
+            val existing = widgetIslands[widget.id]
+            if (existing != null) {
+                existing.configState.value = widget
+                existing.params.x = bounds[0]
+                existing.params.y = bounds[1]
+                existing.params.width = bounds[2]
+                existing.params.height = bounds[3]
+                try {
+                    windowManager.updateViewLayout(existing.view, existing.params)
+                } catch (_: Exception) {}
+            } else {
+                addWidgetIsland(widget, bounds)
+            }
+        }
+
+        // Ensure anchor stays on top
+        anchorIsland?.let { (view, params) ->
+            try {
+                windowManager.removeViewImmediate(view)
+                windowManager.addView(view, params)
+            } catch (_: Exception) {}
         }
     }
 
-    private fun createFloatingIslands() {
-        val showDpad = prefs.getBoolean(KEY_SHOW_DPAD, true)
-        val showRs = prefs.getBoolean(KEY_SHOW_RS, true)
-        val showShoulders = prefs.getBoolean(KEY_SHOW_SHOULDERS, true)
-
-        // 1. Left Thumbstick Island (LS)
-        val lsSizePx = dpToPx(190f)
-        val lsParams = createBaseLayoutParams(lsSizePx, lsSizePx, Gravity.BOTTOM or Gravity.START).apply {
-            x = prefs.getInt("island_ls_x", dpToPx(24f))
-            y = prefs.getInt("island_ls_y", dpToPx(24f))
+    private fun addWidgetIsland(widget: WidgetConfig, bounds: IntArray) {
+        val params = createBaseLayoutParams(bounds[2], bounds[3], Gravity.TOP or Gravity.START).apply {
+            x = bounds[0]
+            y = bounds[1]
         }
-        val lsView = ComposeView(this).apply {
+        val configState = mutableStateOf(widget)
+        val view = ComposeView(this).apply {
             overlayHost.attach(this)
             setContent {
                 val editMode by isEditMode
                 val opacity by overlayOpacity
+                val cfg by configState
+                val (screenW, screenH) = getScreenSize()
+                val (wPx, hPx) = computeWidgetBoxPx(cfg, screenW, screenH)
+                val wDp = pxToDp(wPx)
+                val hDp = pxToDp(hPx)
+
                 IslandContainer(
-                    name = "LS",
+                    name = cfg.effectiveLabel(),
                     isEditMode = editMode,
                     opacity = opacity,
-                    onDrag = { dx, dy -> handleIslandDrag(islands.first { it.key == "island_ls" }, dx, dy) }
+                    onDrag = { dx, dy -> handleWidgetIslandDrag(cfg.id, dx, dy) },
+                    onDragEnd = { commitIslandPosition(cfg.id) },
+                    onResizeDrag = { dx, dy -> handleWidgetIslandResize(cfg.id, dx, dy) },
+                    onResizeEnd = { commitIslandPosition(cfg.id) },
+                    onDelete = {
+                        aggregator.removeWidget(cfg.id)
+                        layoutRepository.deleteWidget(currentLayoutId, cfg.id)
+                    }
                 ) {
-                    Thumbstick(
-                        label = "L",
-                        size = 180.dp,
-                        onValueChange = { nx, ny -> updateLeftStick(nx, ny) },
-                        onL3Change = { pressed -> setButton(BleGamepadServer.BTN_LSB, pressed) }
+                    RenderGamepadWidget(
+                        config = cfg,
+                        width = wDp,
+                        height = hDp,
+                        enabled = !editMode,
+                        onContribution = { contribution ->
+                            aggregator.updateWidget(cfg.id, contribution)
+                        }
                     )
                 }
             }
         }
-        val lsIsland = Island("island_ls", lsView, lsParams, dpToPx(24f), dpToPx(24f))
-        islands.add(lsIsland)
-        windowManager.addView(lsView, lsParams)
+        val island = WidgetIsland(widget.id, configState, view, params)
+        widgetIslands[widget.id] = island
+        windowManager.addView(view, params)
+    }
 
-        // 2. Action Buttons Island (ABXY)
-        val abxySizePx = dpToPx(200f)
-        val abxyParams = createBaseLayoutParams(abxySizePx, abxySizePx, Gravity.BOTTOM or Gravity.END).apply {
-            x = prefs.getInt("island_abxy_x", dpToPx(24f))
-            y = prefs.getInt("island_abxy_y", dpToPx(24f))
+    private fun handleWidgetIslandDrag(widgetId: String, dx: Float, dy: Float) {
+        val island = widgetIslands[widgetId] ?: return
+        val (screenW, screenH) = getScreenSize()
+        val maxX = (screenW - island.params.width).coerceAtLeast(0)
+        val maxY = (screenH - island.params.height).coerceAtLeast(0)
+        island.params.x = (island.params.x + dx.roundToInt()).coerceIn(0, maxX)
+        island.params.y = (island.params.y + dy.roundToInt()).coerceIn(0, maxY)
+        try {
+            windowManager.updateViewLayout(island.view, island.params)
+        } catch (_: Exception) {}
+    }
+
+    private fun handleWidgetIslandResize(widgetId: String, dx: Float, dy: Float) {
+        val island = widgetIslands[widgetId] ?: return
+        val (_, screenH) = getScreenSize()
+        val usableH = (screenH - dpToPx(56f)).coerceAtLeast((screenH * 0.80f).toInt()).toFloat()
+        val cur = island.configState.value
+        val dW = dx / usableH
+        val dH = dy / usableH
+        val updated = if (cur.keepsSquareAspect()) {
+            val nextSide = cur.heightRatio + (dW + dH) * 0.5f
+            cur.copy(widthRatio = nextSide, heightRatio = nextSide).clamped()
+        } else {
+            cur.copy(widthRatio = cur.widthRatio + dW, heightRatio = cur.heightRatio + dH).clamped()
         }
-        val abxyView = ComposeView(this).apply {
-            overlayHost.attach(this)
-            setContent {
-                val editMode by isEditMode
-                val opacity by overlayOpacity
-                IslandContainer(
-                    name = "ABXY",
-                    isEditMode = editMode,
-                    opacity = opacity,
-                    onDrag = { dx, dy -> handleIslandDrag(islands.first { it.key == "island_abxy" }, dx, dy) }
-                ) {
-                    XboxTouchpad(
-                        size = 190.dp,
-                        onButtonsUpdated = { mask -> updateFaceButtons(mask) }
-                    )
-                }
-            }
-        }
-        val abxyIsland = Island("island_abxy", abxyView, abxyParams, dpToPx(24f), dpToPx(24f))
-        islands.add(abxyIsland)
-        windowManager.addView(abxyView, abxyParams)
+        island.configState.value = updated
+        val bounds = computeWidgetWindowBounds(updated)
+        island.params.width = bounds[2]
+        island.params.height = bounds[3]
+        try {
+            windowManager.updateViewLayout(island.view, island.params)
+        } catch (_: Exception) {}
+    }
 
-        // 3. Directional Pad Island (D-Pad)
-        if (showDpad) {
-            val dpadSizePx = dpToPx(190f)
-            val dpadParams = createBaseLayoutParams(dpadSizePx, dpadSizePx, Gravity.BOTTOM or Gravity.START).apply {
-                x = prefs.getInt("island_dpad_x", dpToPx(230f))
-                y = prefs.getInt("island_dpad_y", dpToPx(24f))
-            }
-            val dpadView = ComposeView(this).apply {
-                overlayHost.attach(this)
-                setContent {
-                    val editMode by isEditMode
-                    val opacity by overlayOpacity
-                    IslandContainer(
-                        name = "D-PAD",
-                        isEditMode = editMode,
-                        opacity = opacity,
-                        onDrag = { dx, dy -> handleIslandDrag(islands.first { it.key == "island_dpad" }, dx, dy) }
-                    ) {
-                        DirectionalTouchpad(
-                            size = 180.dp,
-                            onButtonsUpdated = { mask -> updateDpadButtons(mask) }
-                        )
-                    }
-                }
-            }
-            val dpadIsland = Island("island_dpad", dpadView, dpadParams, dpToPx(230f), dpToPx(24f))
-            islands.add(dpadIsland)
-            windowManager.addView(dpadView, dpadParams)
-        }
+    private fun commitIslandPosition(widgetId: String) {
+        val island = widgetIslands[widgetId] ?: return
+        val (screenW, screenH) = getScreenSize()
+        val cfg = island.configState.value
+        val (wPx, hPx) = computeWidgetBoxPx(cfg, screenW, screenH)
+        val pad = dpToPx(12f)
+        val topOffset = dpToPx(48f)
+        val availX = (screenW - wPx).coerceAtLeast(1).toFloat()
+        val availY = (screenH - topOffset - hPx).coerceAtLeast(1).toFloat()
 
-        // 4. Right Thumbstick Island (RS)
-        if (showRs) {
-            val rsSizePx = dpToPx(190f)
-            val rsParams = createBaseLayoutParams(rsSizePx, rsSizePx, Gravity.BOTTOM or Gravity.END).apply {
-                x = prefs.getInt("island_rs_x", dpToPx(230f))
-                y = prefs.getInt("island_rs_y", dpToPx(24f))
-            }
-            val rsView = ComposeView(this).apply {
-                overlayHost.attach(this)
-                setContent {
-                    val editMode by isEditMode
-                    val opacity by overlayOpacity
-                    IslandContainer(
-                        name = "RS",
-                        isEditMode = editMode,
-                        opacity = opacity,
-                        onDrag = { dx, dy -> handleIslandDrag(islands.first { it.key == "island_rs" }, dx, dy) }
-                    ) {
-                        Thumbstick(
-                            label = "R",
-                            size = 180.dp,
-                            onValueChange = { nx, ny -> updateRightStick(nx, ny) },
-                            onL3Change = { pressed -> setButton(BleGamepadServer.BTN_RSB, pressed) }
-                        )
-                    }
-                }
-            }
-            val rsIsland = Island("island_rs", rsView, rsParams, dpToPx(230f), dpToPx(24f))
-            islands.add(rsIsland)
-            windowManager.addView(rsView, rsParams)
-        }
+        val normX = ((island.params.x + pad) / availX).coerceIn(0f, 1f)
+        val normY = ((island.params.y + pad - topOffset) / availY).coerceIn(0f, 1f)
+        val updated = cfg.copy(x = normX, y = normY).clamped()
+        island.configState.value = updated
+        isLocalDragCommit = true
+        layoutRepository.updateWidget(currentLayoutId, updated)
+    }
 
-        // 5. Left Shoulder (LB & LT)
-        if (showShoulders) {
-            val shoulderWidthPx = dpToPx(180f)
-            val shoulderHeightPx = dpToPx(85f)
-            val lShoulderParams = createBaseLayoutParams(shoulderWidthPx, shoulderHeightPx, Gravity.TOP or Gravity.START).apply {
-                x = prefs.getInt("island_l_shoulder_x", dpToPx(24f))
-                y = prefs.getInt("island_l_shoulder_y", dpToPx(16f))
-            }
-            val lShoulderView = ComposeView(this).apply {
-                overlayHost.attach(this)
-                setContent {
-                    val editMode by isEditMode
-                    val opacity by overlayOpacity
-                    IslandContainer(
-                        name = "LB / LT",
-                        isEditMode = editMode,
-                        opacity = opacity,
-                        onDrag = { dx, dy -> handleIslandDrag(islands.first { it.key == "island_l_shoulder" }, dx, dy) }
-                    ) {
-                        ShoulderTouchpad(
-                            side = ShoulderSide.LEFT,
-                            width = 170.dp,
-                            height = 75.dp,
-                            onBumperChange = { pressed -> setButton(BleGamepadServer.BTN_LB, pressed) },
-                            onTriggerChange = { pressed, value -> updateLeftTrigger(if (pressed) value else 0f) }
-                        )
-                    }
-                }
-            }
-            val lShoulderIsland = Island("island_l_shoulder", lShoulderView, lShoulderParams, dpToPx(24f), dpToPx(16f))
-            islands.add(lShoulderIsland)
-            windowManager.addView(lShoulderView, lShoulderParams)
-
-            // 6. Right Shoulder (RB & RT)
-            val rShoulderParams = createBaseLayoutParams(shoulderWidthPx, shoulderHeightPx, Gravity.TOP or Gravity.END).apply {
-                x = prefs.getInt("island_r_shoulder_x", dpToPx(24f))
-                y = prefs.getInt("island_r_shoulder_y", dpToPx(16f))
-            }
-            val rShoulderView = ComposeView(this).apply {
-                overlayHost.attach(this)
-                setContent {
-                    val editMode by isEditMode
-                    val opacity by overlayOpacity
-                    IslandContainer(
-                        name = "RB / RT",
-                        isEditMode = editMode,
-                        opacity = opacity,
-                        onDrag = { dx, dy -> handleIslandDrag(islands.first { it.key == "island_r_shoulder" }, dx, dy) }
-                    ) {
-                        ShoulderTouchpad(
-                            side = ShoulderSide.RIGHT,
-                            width = 170.dp,
-                            height = 75.dp,
-                            onBumperChange = { pressed -> setButton(BleGamepadServer.BTN_RB, pressed) },
-                            onTriggerChange = { pressed, value -> updateRightTrigger(if (pressed) value else 0f) }
-                        )
-                    }
-                }
-            }
-            val rShoulderIsland = Island("island_r_shoulder", rShoulderView, rShoulderParams, dpToPx(24f), dpToPx(16f))
-            islands.add(rShoulderIsland)
-            windowManager.addView(rShoulderView, rShoulderParams)
-        }
-
-        // 7. Floating Duck Anchor & Quick Settings
+    private fun createAnchorIsland() {
         val anchorParams = createBaseLayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -699,16 +612,29 @@ class GamepadOverlayService : Service() {
                 val editMode by isEditMode
                 val opacity by overlayOpacity
                 val shizukuReady by isShizukuConnected
+                val doc by layoutRepository.document.collectAsState()
+                val activeLayout = doc.activeLayout()
+
                 FloatingDuckAnchor(
                     isEditMode = editMode,
                     shizukuConnected = shizukuReady,
                     opacity = opacity,
-                    onToggleEditMode = { isEditMode.value = !isEditMode.value },
+                    activeLayoutId = activeLayout.id,
+                    activeLayoutName = activeLayout.name,
+                    layouts = doc.layouts,
+                    onSelectLayout = { id -> layoutRepository.selectLayout(id) },
+                    onToggleEditMode = {
+                        isEditMode.value = !isEditMode.value
+                        if (isEditMode.value) aggregator.clearAll()
+                    },
                     onOpacityChange = { newOp ->
                         overlayOpacity.value = newOp
                         prefs.edit().putFloat(KEY_OPACITY, newOp).apply()
                     },
-                    onResetPositions = { resetAllPositions() },
+                    onResetPositions = {
+                        aggregator.clearAll()
+                        layoutRepository.resetLayoutToDefault(activeLayout.id)
+                    },
                     onCloseOverlay = { stopSelf() },
                     onOpenApp = {
                         val launchIntent = Intent(this@GamepadOverlayService, MainActivity::class.java).apply {
@@ -717,41 +643,56 @@ class GamepadOverlayService : Service() {
                         startActivity(launchIntent)
                     },
                     onDragAnchor = { dx, dy ->
-                        handleIslandDrag(islands.first { it.key == "island_anchor" }, dx, dy)
+                        val (screenW, screenH) = getScreenSize()
+                        anchorParams.x = (anchorParams.x + dx.roundToInt()).coerceIn(-(screenW / 2), screenW / 2)
+                        anchorParams.y = (anchorParams.y + dy.roundToInt()).coerceIn(0, (screenH - 60).coerceAtLeast(0))
+                        try {
+                            windowManager.updateViewLayout(this, anchorParams)
+                        } catch (_: Exception) {}
+                        prefs.edit()
+                            .putInt("island_anchor_x", anchorParams.x)
+                            .putInt("island_anchor_y", anchorParams.y)
+                            .apply()
                     }
                 )
             }
         }
-        val anchorIsland = Island("island_anchor", anchorView, anchorParams, 0, dpToPx(8f))
-        islands.add(anchorIsland)
+        anchorIsland = Pair(anchorView, anchorParams)
         windowManager.addView(anchorView, anchorParams)
     }
 }
 
-// Wrapper for discrete floating island controls
 @Composable
 fun IslandContainer(
     name: String,
     isEditMode: Boolean,
     opacity: Float,
     onDrag: (Float, Float) -> Unit,
+    onDragEnd: () -> Unit,
+    onResizeDrag: (Float, Float) -> Unit,
+    onResizeEnd: () -> Unit,
+    onDelete: () -> Unit,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
     Box(
         modifier = modifier
+            .padding(12.dp)
             .alpha(if (isEditMode) 1f else opacity)
             .then(
                 if (isEditMode) {
                     Modifier
                         .border(2.dp, Color(0xFF00E5FF), RoundedCornerShape(12.dp))
                         .background(Color(0x2200E5FF), RoundedCornerShape(12.dp))
-                        .padding(4.dp)
                         .pointerInput(Unit) {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                onDrag(dragAmount.x, dragAmount.y)
-                            }
+                            detectDragGestures(
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    onDrag(dragAmount.x, dragAmount.y)
+                                },
+                                onDragEnd = onDragEnd,
+                                onDragCancel = onDragEnd
+                            )
                         }
                 } else {
                     Modifier
@@ -769,21 +710,65 @@ fun IslandContainer(
                 Text(
                     text = "✥ $name",
                     color = Color.Black,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                 )
+            }
+
+            // Delete widget badge
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = 6.dp, y = (-6).dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFE53935))
+                    .border(1.dp, Color.Black, CircleShape)
+                    .clickable(onClick = onDelete),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("✕", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+
+            // Resize handle
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 6.dp, y = 6.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFFFB300))
+                    .border(1.dp, Color.Black, CircleShape)
+                    .pointerInput(Unit) {
+                        detectDragGestures(
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                onResizeDrag(dragAmount.x, dragAmount.y)
+                            },
+                            onDragEnd = onResizeEnd,
+                            onDragCancel = onResizeEnd
+                        )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("⤢", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
 }
 
-// Floating Duck Anchor with Quick Controls Toolbar
 @Composable
 fun FloatingDuckAnchor(
     isEditMode: Boolean,
     shizukuConnected: Boolean,
     opacity: Float,
+    activeLayoutId: String,
+    activeLayoutName: String,
+    layouts: List<GamepadLayout>,
+    onSelectLayout: (String) -> Unit,
     onToggleEditMode: () -> Unit,
     onOpacityChange: (Float) -> Unit,
     onResetPositions: () -> Unit,
@@ -797,7 +782,6 @@ fun FloatingDuckAnchor(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier.wrapContentSize()
     ) {
-        // Floating Duck Pill
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
@@ -817,9 +801,8 @@ fun FloatingDuckAnchor(
                 }
                 .padding(horizontal = 10.dp, vertical = 5.dp)
         ) {
-            PixelDuckIcon(size = 28.dp)
+            PixelDuckIcon(size = 26.dp)
             Spacer(modifier = Modifier.width(6.dp))
-            // Status LED
             Box(
                 modifier = Modifier
                     .size(8.dp)
@@ -828,14 +811,16 @@ fun FloatingDuckAnchor(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = if (isEditMode) "EDIT" else "OVERLAY",
+                text = if (isEditMode) "EDIT" else activeLayoutName,
                 color = if (isEditMode) Color(0xFF00E5FF) else Color.White,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 88.dp)
             )
         }
 
-        // Expanded Quick Controls Drawer
         AnimatedVisibility(
             visible = isExpanded,
             enter = expandVertically(),
@@ -847,13 +832,12 @@ fun FloatingDuckAnchor(
                 border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF333344)),
                 modifier = Modifier
                     .padding(top = 8.dp)
-                    .width(260.dp)
+                    .width(270.dp)
             ) {
                 Column(
                     modifier = Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Title & Shizuku Status
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -873,7 +857,34 @@ fun FloatingDuckAnchor(
                         )
                     }
 
-                    // Edit Mode Toggle Button
+                    // Quick Layout Switcher
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Layout", color = Color(0xFFB0B0C0), fontSize = 11.sp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            layouts.take(4).forEach { layoutItem ->
+                                val selected = layoutItem.id == activeLayoutId
+                                Surface(
+                                    color = if (selected) Color(0xFF00E5FF) else Color(0xFF2B2C3C),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.clickable { onSelectLayout(layoutItem.id) }
+                                ) {
+                                    Text(
+                                        text = layoutItem.name,
+                                        color = if (selected) Color.Black else Color.White,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Button(
                         onClick = onToggleEditMode,
                         colors = ButtonDefaults.buttonColors(
@@ -884,13 +895,12 @@ fun FloatingDuckAnchor(
                         shape = RoundedCornerShape(8.dp)
                     ) {
                         Text(
-                            text = if (isEditMode) "✓ Done Repositioning" else "✏️ Reposition Controls",
+                            text = if (isEditMode) "✓ Done Editing Islands" else "✏️ Move / Resize / Delete",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
 
-                    // Opacity Slider
                     Column {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -907,7 +917,6 @@ fun FloatingDuckAnchor(
                         )
                     }
 
-                    // Action buttons row
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -918,7 +927,7 @@ fun FloatingDuckAnchor(
                             shape = RoundedCornerShape(8.dp),
                             contentPadding = PaddingValues(vertical = 4.dp)
                         ) {
-                            Text("Reset", fontSize = 11.sp, color = Color(0xFFB0B0C0))
+                            Text("Reset", fontSize = 11.sp, color = Color(0xFFFFD54F))
                         }
                         OutlinedButton(
                             onClick = onOpenApp,
