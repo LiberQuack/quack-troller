@@ -91,18 +91,18 @@ class GamepadStateTest {
     @Test
     fun testButtonBanks() {
         val state = GamepadState().apply {
-            buttons = BleGamepadServer.BTN_A or
-                    BleGamepadServer.BTN_B or
-                    BleGamepadServer.BTN_X or
-                    BleGamepadServer.BTN_Y or
-                    BleGamepadServer.BTN_LB or
-                    BleGamepadServer.BTN_RB or
-                    BleGamepadServer.BTN_VIEW or
-                    BleGamepadServer.BTN_MENU or
-                    BleGamepadServer.BTN_GUIDE or
-                    BleGamepadServer.BTN_LSB or
-                    BleGamepadServer.BTN_RSB or
-                    BleGamepadServer.BTN_SHARE
+            buttons = XboxButtons.A or
+                    XboxButtons.B or
+                    XboxButtons.X or
+                    XboxButtons.Y or
+                    XboxButtons.LB or
+                    XboxButtons.RB or
+                    XboxButtons.VIEW or
+                    XboxButtons.MENU or
+                    XboxButtons.GUIDE or
+                    XboxButtons.LSB or
+                    XboxButtons.RSB or
+                    XboxButtons.SHARE
         }
         val report = state.buildReport()
 
@@ -121,35 +121,35 @@ class GamepadStateTest {
     @Test
     fun testIndividualButtons() {
         // Individual test for X (bit 3 = 0x08) and Y (bit 4 = 0x10) matching Android CTS / xpadneo
-        val stateX = GamepadState().apply { buttons = BleGamepadServer.BTN_X }
+        val stateX = GamepadState().apply { buttons = XboxButtons.X }
         assertEquals(0x08.toByte(), stateX.buildReport()[13])
 
-        val stateY = GamepadState().apply { buttons = BleGamepadServer.BTN_Y }
+        val stateY = GamepadState().apply { buttons = XboxButtons.Y }
         assertEquals(0x10.toByte(), stateY.buildReport()[13])
 
-        val stateLB = GamepadState().apply { buttons = BleGamepadServer.BTN_LB }
+        val stateLB = GamepadState().apply { buttons = XboxButtons.LB }
         assertEquals(0x40.toByte(), stateLB.buildReport()[13])
 
-        val stateRB = GamepadState().apply { buttons = BleGamepadServer.BTN_RB }
+        val stateRB = GamepadState().apply { buttons = XboxButtons.RB }
         assertEquals(0x80.toByte(), stateRB.buildReport()[13])
 
         // Test View (bit 2 = 0x04), Menu (bit 3 = 0x08), Guide (bit 4 = 0x10), L3 (bit 5 = 0x20), R3 (bit 6 = 0x40)
-        val stateView = GamepadState().apply { buttons = BleGamepadServer.BTN_VIEW }
+        val stateView = GamepadState().apply { buttons = XboxButtons.VIEW }
         assertEquals(0x04.toByte(), stateView.buildReport()[14])
 
-        val stateMenu = GamepadState().apply { buttons = BleGamepadServer.BTN_MENU }
+        val stateMenu = GamepadState().apply { buttons = XboxButtons.MENU }
         assertEquals(0x08.toByte(), stateMenu.buildReport()[14])
 
-        val stateGuide = GamepadState().apply { buttons = BleGamepadServer.BTN_GUIDE }
+        val stateGuide = GamepadState().apply { buttons = XboxButtons.GUIDE }
         assertEquals(0x10.toByte(), stateGuide.buildReport()[14])
 
-        val stateLSB = GamepadState().apply { buttons = BleGamepadServer.BTN_LSB }
+        val stateLSB = GamepadState().apply { buttons = XboxButtons.LSB }
         assertEquals(0x20.toByte(), stateLSB.buildReport()[14])
 
-        val stateRSB = GamepadState().apply { buttons = BleGamepadServer.BTN_RSB }
+        val stateRSB = GamepadState().apply { buttons = XboxButtons.RSB }
         assertEquals(0x40.toByte(), stateRSB.buildReport()[14])
 
-        val stateShare = GamepadState().apply { buttons = BleGamepadServer.BTN_SHARE }
+        val stateShare = GamepadState().apply { buttons = XboxButtons.SHARE }
         assertEquals(0x01.toByte(), stateShare.buildReport()[15])
     }
 
@@ -164,5 +164,15 @@ class GamepadStateTest {
         assertEquals(7.toByte(), GamepadState.calculateHat(XboxButtons.DPAD_LEFT))
         assertEquals(8.toByte(), GamepadState.calculateHat(XboxButtons.DPAD_UP or XboxButtons.DPAD_LEFT))
         assertEquals(0.toByte(), GamepadState.calculateHat(0))
+    }
+
+    // Same inputs and bytes as buildReport() in desktop-server/web/gamepad.js
+    @Test
+    fun testReportMatchesWebClient() {
+        val buttons = XboxButtons.A or XboxButtons.X or XboxButtons.RB or XboxButtons.VIEW or
+            XboxButtons.GUIDE or XboxButtons.RSB or XboxButtons.SHARE or XboxButtons.DPAD_UP or XboxButtons.DPAD_LEFT
+        val report = GamepadState.fromInputs(buttons, -1f, 1f, 0.5f, 0f, 1f, 0.5f).buildReport()
+        val hex = report.joinToString("") { "%02x".format(it) }
+        assertEquals("0000ffffffbf0080ff03000208895401", hex)
     }
 }

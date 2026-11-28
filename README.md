@@ -143,24 +143,26 @@ The controller sends standard 8-byte HID gamepad input reports:
 
 ---
 
-## 🌐 Embedded Debug HTTP API (Port 8080)
+## 🛠 Debugging over ADB
 
-When running on local Wi-Fi, the app hosts an embedded REST API at `http://<PHONE_IP>:8080` (or `localhost:8080` via `adb forward tcp:8080 tcp:8080`) for diagnostics, test automation, and synthetic input injection:
+The app has no debug server; everything goes through `adb`:
 
-| Method | Endpoint | Description | Example Request Payload |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/status` | Connection state, advertising, bonded devices, and report statistics | None |
-| `POST` | `/connect` | Actively initiate BLE GATT connection to a specific device | `{"address": "14:75:5B:C0:1B:46"}` |
-| `POST` | `/disconnect` | Disconnect current active Bluetooth session and cease advertising | `{}` |
-| `POST` | `/guide_button` | Trigger synthetic Xbox Guide button interaction | `{"action": "short_press"}` or `{"action": "long_press"}` |
-| `POST` | `/button` | Tap, press, or release a controller button | `{"button": "A", "tapMs": 100}` or `{"button": "X", "pressed": true}` |
-| `POST` | `/stick` | Deflect analog thumbstick (`-1.0` to `1.0`) | `{"stick": "left", "x": 0.8, "y": -0.5}` |
-| `POST` | `/trigger` | Sweep analog trigger axis (`0.0` to `1.0`) | `{"trigger": "RT", "value": 0.75}` |
-| `POST` | `/send_report` | Dispatch raw 8-byte input report | `{"buttons": 1, "lx": 0.5, "lt": 1.0}` |
-| `GET` | `/discovered` | List nearby devices from inquiry scan | None |
-| `POST` | `/scan` | Start or stop Bluetooth inquiry scan | `{"action": "start"}` or `{"action": "stop"}` |
-| `GET` | `/logs?limit=50` | Retrieve recent in-memory log buffer | None |
-| `POST` | `/clear_logs` | Clear in-memory log buffer | `{}` |
+```bash
+# Logs
+adb logcat -s BleGamepadServer MainActivity GamepadOverlayService
+
+# Find on-screen controls (duck, buttons) and their bounds
+adb shell uiautomator dump /sdcard/ui.xml && adb pull /sdcard/ui.xml
+
+# Tap / long-press / hold a control at its center (x y)
+adb shell input tap 1200 60                       # duck: connect / disconnect
+adb shell input swipe 1200 60 1200 60 1500        # duck long-press: forget host + pair
+adb shell input swipe 1900 700 1900 700 2000      # hold a button for 2s
+adb shell input swipe 300 700 450 700 800         # drag a stick
+
+# Saved host
+adb shell run-as com.example.btgamepad cat shared_prefs/bt_gamepad_prefs.xml
+```
 
 ---
 
@@ -169,20 +171,17 @@ When running on local Wi-Fi, the app hosts an embedded REST API at `http://<PHON
 Verify that your Linux system recognizes the controller and receives input events:
 
 ```bash
-# 1. Forward debug port via ADB (optional for easy curl access)
-adb forward tcp:8080 tcp:8080
-
-# 2. Check if the Linux kernel registered the joystick device node
+# 1. Check if the Linux kernel registered the joystick device node
 ls -l /dev/input/js*
 cat /proc/bus/input/devices | grep -A 8 -B 2 -i "28de:11ff\|gamepad"
 
-# 3. Monitor high-level joystick events
+# 2. Monitor high-level joystick events
 jstest /dev/input/js1
 
-# 4. Monitor raw evdev kernel events
+# 3. Monitor raw evdev kernel events
 evtest /dev/input/eventX
 
-# 5. Web Gamepad Tester
+# 4. Web Gamepad Tester
 # Open in Google Chrome / Brave / Firefox:
 https://hardwaretester.com/gamepad
 ```
@@ -195,7 +194,7 @@ If the phone UI shows **Connected** (Green duck icon), but inputs do not appear 
 
 ### 1. Dual-Mode Trap: Classic Bluetooth (BR/EDR) vs. BLE HOGP Link
 - **The Issue**: Dual-mode Android devices (e.g. Galaxy Z Fold 5) present both Classic Bluetooth (BR/EDR) and Bluetooth Low Energy (BLE) transports. If your Linux host connects only to the phone's Classic Bluetooth profile, BlueZ binds it as an audio/media endpoint (`Gamepad - Fold 5 (AVRCP)` under `/proc/bus/input/devices`), but **not** as a joystick.
-- **Symptom**: `curl http://localhost:8080/status` reports `"controllerState": "CONNECTED"`, but `"lastSendSuccess": false`.
+- **Symptom**: the app shows Connected, but no joystick appears on the other device.
 - **Diagnosis**:
   ```bash
   # Check if an actual HID input node exists (Vendor 28de Product 11ff)
@@ -210,10 +209,7 @@ If the phone UI shows **Connected** (Green duck icon), but inputs do not appear 
     # Connect to the BLE advertisement address for the controller
     bluetoothctl connect <BLE_DEVICE_MAC>
     ```
-  - Or trigger an active reconnect from the controller to your Linux host:
-    ```bash
-    curl -X POST http://localhost:8080/guide_button -H "Content-Type: application/json" -d '{"action": "short_press"}'
-    ```
+  - Or tap the duck to make the controller reconnect to the saved host.
   - Once HOGP completes the GATT handshake, BlueZ's `uhid` driver registers `/dev/input/jsX` and `/dev/input/eventX`.
 
 ### 2. Pairing Times Out After ~30s ("Pairing not confirmed by <host>")
@@ -224,5 +220,5 @@ If the phone UI shows **Connected** (Green duck icon), but inputs do not appear 
 - **The Issue**: By HTML5 Gamepad specification, browsers (Google Chrome, Brave, Edge, Firefox) **will NOT expose any connected gamepad** to web pages (including `https://hardwaretester.com/gamepad`) or fire `gamepadconnected` until a physical button is pressed while the browser tab is focused and active.
 - **Fix**:
   - Click on the `https://hardwaretester.com/gamepad` browser tab to focus the window.
-  - Press any button on the controller (or send a synthetic tap via `curl -X POST http://localhost:8080/button -d '{"button":"A","tapMs":100}' -H "Content-Type: application/json"`).
+  - Press any button on the controller (or `adb shell input tap` on a button).
   - The controller `Gamepad - Fold 5 (STANDARD GAMEPAD Vendor: 28de Product: 11ff)` will immediately appear on the tester with 17 buttons and 4 axes.

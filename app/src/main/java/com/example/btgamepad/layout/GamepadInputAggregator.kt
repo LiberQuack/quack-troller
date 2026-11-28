@@ -1,5 +1,7 @@
 package com.example.btgamepad.layout
 
+import com.example.btgamepad.GamepadState
+
 data class WidgetInputContribution(
     val buttonsMask: Int = 0,
     val lx: Float = 0f,
@@ -41,7 +43,9 @@ data class AggregatedGamepadState(
     val ry: Float = 0f,
     val lt: Float = 0f,
     val rt: Float = 0f
-)
+) {
+    fun toReport(): ByteArray = GamepadState.fromInputs(buttons, lx, ly, rx, ry, lt, rt).buildReport()
+}
 
 /**
  * Combines per-widget input contributions so multiple widgets mapped to the same

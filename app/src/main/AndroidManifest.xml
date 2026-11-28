@@ -18,10 +18,6 @@
     <!-- Haptic Force Feedback Output Report -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Debug/Dev Mode HTTP Server -->
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
     <!-- Overlay & Kernel Input Virtualization Permissions -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

@@ -23,12 +23,8 @@ class GamepadUserService(private val context: Context? = null) : IGamepadInputSe
         return nativeInit(deviceName, vendorId, productId)
     }
 
-    override fun sendState(buttonsMask: Int, lx: Int, ly: Int, rx: Int, ry: Int) {
-        nativeSendState(buttonsMask, lx, ly, rx, ry)
-    }
-
-    override fun sendFullReport(buttonsMask: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int) {
-        nativeSendFullReport(buttonsMask, lx, ly, rx, ry, lt, rt)
+    override fun sendReport(report: ByteArray) {
+        nativeSendReport(report)
     }
 
     override fun releaseDevice() {
@@ -41,7 +37,6 @@ class GamepadUserService(private val context: Context? = null) : IGamepadInputSe
     }
 
     private external fun nativeInit(name: String, vid: Int, pid: Int): Boolean
-    private external fun nativeSendState(mask: Int, lx: Int, ly: Int, rx: Int, ry: Int)
-    private external fun nativeSendFullReport(mask: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int)
+    private external fun nativeSendReport(report: ByteArray)
     private external fun nativeRelease()
 }

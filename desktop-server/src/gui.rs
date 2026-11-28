@@ -205,15 +205,10 @@ impl eframe::App for DesktopGuiApp {
                     }
                     Err(_) => format!("{}", active_clients),
                 };
-                let layout_info = match self.state.layouts.try_read() {
-                    Ok(doc) => format!("Layout: {} ({} saved)", doc.active_layout_name(), doc.layouts.len()),
-                    Err(_) => "Layout: ...".to_string(),
-                };
-
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} | Clients: {} | Reports: {}\n{}",
-                        vpad_status, slots_text, total_reports, layout_info
+                        "{} | Clients: {} | Reports: {}",
+                        vpad_status, slots_text, total_reports
                     ))
                     .size(11.0)
                     .color(egui::Color32::from_rgb(130, 130, 150)),

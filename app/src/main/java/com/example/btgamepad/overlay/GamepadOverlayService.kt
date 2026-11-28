@@ -66,17 +66,11 @@ class GamepadOverlayService : Service() {
         val isRunning = _isRunning.asStateFlow()
 
         const val ACTION_STOP_OVERLAY = "com.example.btgamepad.ACTION_STOP_OVERLAY"
-        const val ACTION_SEND_REPORT = "com.example.btgamepad.ACTION_SEND_REPORT"
         const val NOTIFICATION_CHANNEL_ID = "gamepad_overlay_channel"
         const val NOTIFICATION_ID = 1001
 
         const val PREFS_NAME = "gamepad_overlay_prefs"
         const val KEY_OPACITY = "overlay_opacity"
-
-        var instance: GamepadOverlayService? = null
-            private set
-        var activeVirtualGamepadService: IGamepadInputService? = null
-            private set
     }
 
     private lateinit var windowManager: WindowManager
@@ -92,26 +86,7 @@ class GamepadOverlayService : Service() {
     private val overlayOpacity = mutableStateOf(0.70f)
     private val isShizukuConnected = mutableStateOf(false)
 
-    // Gamepad controller state
-    private var buttonsMask = 0
-    private var stickLx = 0
-    private var stickLy = 0
-    private var stickRx = 0
-    private var stickRy = 0
-    private var triggerLt = 0
-    private var triggerRt = 0
-
-    private val aggregator = GamepadInputAggregator { state ->
-        injectReport(
-            buttons = state.buttons,
-            lx = (state.lx * 32767f).toInt().coerceIn(-32768, 32767),
-            ly = (state.ly * 32767f).toInt().coerceIn(-32768, 32767),
-            rx = (state.rx * 32767f).toInt().coerceIn(-32768, 32767),
-            ry = (state.ry * 32767f).toInt().coerceIn(-32768, 32767),
-            lt = (state.lt * 1023f).toInt().coerceIn(0, 1023),
-            rt = (state.rt * 1023f).toInt().coerceIn(0, 1023)
-        )
-    }
+    private val aggregator = GamepadInputAggregator { state -> sendReport(state.toReport()) }
 
     private data class WidgetIsland(
         val widgetId: String,
@@ -131,14 +106,13 @@ class GamepadOverlayService : Service() {
         )
             .daemon(false)
             .processNameSuffix("uinput_driver")
-            .version(1)
+            .version(2)
     }
 
     private val shizukuConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             DebugLogManager.i("GamepadOverlayService", "Shizuku UserService connected!")
             virtualGamepadService = IGamepadInputService.Stub.asInterface(service)
-            activeVirtualGamepadService = virtualGamepadService
             isUserServiceBound = true
             isShizukuConnected.value = true
             try {
@@ -155,7 +129,6 @@ class GamepadOverlayService : Service() {
 
         override fun onServiceDisconnected(name: ComponentName?) {
             DebugLogManager.w("GamepadOverlayService", "Shizuku UserService disconnected")
-            activeVirtualGamepadService = null
             virtualGamepadService = null
             isUserServiceBound = false
             isShizukuConnected.value = false
@@ -173,7 +146,6 @@ class GamepadOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        instance = this
         DebugLogManager.i("GamepadOverlayService", "onCreate called")
         _isRunning.value = true
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -204,39 +176,8 @@ class GamepadOverlayService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_SEND_REPORT -> {
-                val buttons = intent.getIntExtra("buttons", 0)
-                val lx = intent.getIntExtra("lx", 0)
-                val ly = intent.getIntExtra("ly", 0)
-                val rx = intent.getIntExtra("rx", 0)
-                val ry = intent.getIntExtra("ry", 0)
-                val lt = intent.getIntExtra("lt", 0)
-                val rt = intent.getIntExtra("rt", 0)
-                injectReport(buttons, lx, ly, rx, ry, lt, rt)
-                return START_STICKY
-            }
         }
         return START_STICKY
-    }
-
-    @Synchronized
-    fun injectReport(
-        buttons: Int,
-        lx: Int = 0,
-        ly: Int = 0,
-        rx: Int = 0,
-        ry: Int = 0,
-        lt: Int = 0,
-        rt: Int = 0
-    ) {
-        buttonsMask = buttons
-        stickLx = lx
-        stickLy = ly
-        stickRx = rx
-        stickRy = ry
-        triggerLt = lt
-        triggerRt = rt
-        dispatchInputState()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -258,8 +199,6 @@ class GamepadOverlayService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         DebugLogManager.i("GamepadOverlayService", "onDestroy called")
-        instance = null
-        activeVirtualGamepadService = null
         _isRunning.value = false
         serviceScope.cancel()
         aggregator.clearAll()
@@ -377,18 +316,9 @@ class GamepadOverlayService : Service() {
         }
     }
 
-    @Synchronized
-    private fun dispatchInputState() {
+    private fun sendReport(report: ByteArray) {
         try {
-            virtualGamepadService?.sendFullReport(
-                buttonsMask,
-                stickLx,
-                stickLy,
-                stickRx,
-                stickRy,
-                triggerLt,
-                triggerRt
-            )
+            virtualGamepadService?.sendReport(report)
         } catch (e: Exception) {
             DebugLogManager.e("GamepadOverlayService", "Failed to dispatch input to uinput", e)
         }

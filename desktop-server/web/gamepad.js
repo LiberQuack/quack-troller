@@ -3,10 +3,10 @@
  * Supports customizable layouts, all 5 widget types, live host persistence & sync.
  */
 
+// Same bits as XboxButtons in GamepadReport.kt: bits 0-15 are report bytes 13-15, D-pad bits feed the hat
 const BTN = {
-    A: 1 << 0, B: 1 << 1, C: 1 << 2, X: 1 << 3, Y: 1 << 4, Z: 1 << 5, LB: 1 << 6, RB: 1 << 7,
-    LT_DIGITAL: 1 << 8, RT_DIGITAL: 1 << 9, VIEW: 1 << 10, MENU: 1 << 11, GUIDE: 1 << 12,
-    LSB: 1 << 13, RSB: 1 << 14, SHARE: 1 << 15,
+    A: 1 << 0, B: 1 << 1, X: 1 << 3, Y: 1 << 4, LB: 1 << 6, RB: 1 << 7,
+    VIEW: 1 << 10, MENU: 1 << 11, GUIDE: 1 << 12, LSB: 1 << 13, RSB: 1 << 14, SHARE: 1 << 15,
     DPAD_UP: 1 << 16, DPAD_DOWN: 1 << 17, DPAD_LEFT: 1 << 18, DPAD_RIGHT: 1 << 19,
 };
 
@@ -64,7 +64,7 @@ const state = { ...ZERO_CONTRIB };
 const contributions = new Map();
 
 let ws = null, wakeLock = null, isEditMode = false, selectedWidgetId = null;
-let isDraggingInEditor = false, pendingRemoteDoc = null, lastReportJson = "", guideOverridePressed = false;
+let isDraggingInEditor = false, pendingRemoteDoc = null, lastReportKey = "", guideOverridePressed = false;
 let layoutsDoc = createDefaultDocument();
 
 function clampWidget(raw) {
@@ -177,10 +177,31 @@ function recomputeAndSendState() {
     sendState();
 }
 
+// Hat values 1..8 clockwise from north, indexed by [up, right, down, left] bits
+const HAT = { 1: 1, 3: 2, 2: 3, 6: 4, 4: 5, 12: 6, 8: 7, 9: 8 };
+
+// 16-byte Xbox BLE HID input report, identical to GamepadState.buildReport on Android
+function buildReport(s) {
+    const r = new Uint8Array(16);
+    const u16 = (off, v) => { r[off] = v & 0xFF; r[off + 1] = (v >> 8) & 0xFF; };
+    const stick = (v) => clamp(Math.round(clamp(v, -1, 1) * 32767.5 + 32767.5), 0, 65535);
+    const trigger = (v) => Math.round(clamp(v, 0, 1) * 1023);
+    u16(0, stick(s.lx)); u16(2, stick(s.ly)); u16(4, stick(s.rx)); u16(6, stick(s.ry));
+    u16(8, trigger(s.lt)); u16(10, trigger(s.rt));
+    const b = s.buttons;
+    const dirs = ((b & BTN.DPAD_UP) ? 1 : 0) | ((b & BTN.DPAD_RIGHT) ? 2 : 0) | ((b & BTN.DPAD_DOWN) ? 4 : 0) | ((b & BTN.DPAD_LEFT) ? 8 : 0);
+    r[12] = HAT[dirs] || 0;
+    r[13] = b & 0xDB; r[14] = (b >> 8) & 0x7C; r[15] = (b >> 15) & 0x01;
+    return r;
+}
+
 function sendState() {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const json = JSON.stringify(state);
-    if (json !== lastReportJson) { lastReportJson = json; ws.send(json); }
+    const report = buildReport(state);
+    const key = report.join(",");
+    if (key === lastReportKey) return;
+    lastReportKey = key;
+    ws.send(report);
 }
 
 const vibrate = (ms) => { if (navigator.vibrate) try { navigator.vibrate(ms); } catch (_) {} };
@@ -214,27 +235,16 @@ function commitLayoutsDocument(mutator, { reRender = true } = {}) {
     pushLayoutsToHost();
 }
 
-async function pushLayoutsToHost() {
-    setSyncStatus("Saving...", false);
-    if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "update_layouts", data: layoutsDoc }));
-        setSyncStatus("Synced", true);
-        return;
-    }
-    try {
-        const res = await fetch("/layouts", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(layoutsDoc) });
-        if (res.ok) { layoutsDoc = normalizeDocument(await res.json()); setSyncStatus("Synced", true); }
-        else setSyncStatus("Sync Err", false);
-    } catch (_) { setSyncStatus("Offline", false); }
+function pushLayoutsToHost() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) { setSyncStatus("Offline", false); return; }
+    ws.send(JSON.stringify({ type: "update_layouts", data: layoutsDoc }));
+    setSyncStatus("Synced", true);
 }
 
-async function fetchLayoutsFromHost() {
+function fetchLayoutsFromHost() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) { setSyncStatus("Offline", false); return; }
     setSyncStatus("Syncing...", false);
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "request_layouts" }));
-    try {
-        const res = await fetch("/layouts");
-        if (res.ok) applyIncomingDocument(await res.json());
-    } catch (_) { setSyncStatus("Offline", false); }
+    ws.send(JSON.stringify({ type: "request_layouts" }));
 }
 
 function connectWebSocket() {
@@ -245,7 +255,7 @@ function connectWebSocket() {
     ws = new WebSocket(`${proto}//${location.host}/ws`);
     ws.onopen = () => {
         dot.className = "status-dot connected"; txt.textContent = "Connected"; duck.className = "connected";
-        sendState(); requestWakeLock();
+        lastReportKey = ""; sendState(); requestWakeLock();
     };
     ws.onmessage = (ev) => {
         if (typeof ev.data !== "string") return;
@@ -918,7 +928,7 @@ function openLayoutsModal() {
         footer.innerHTML = `<button class="toolbar-btn" id="btn-pull" style="margin-right:auto;">🔄 Pull from Host</button><button class="toolbar-btn success" id="btn-done">Close</button>`;
         card.appendChild(footer);
         footer.querySelector("#btn-done").onclick = closeModal;
-        footer.querySelector("#btn-pull").onclick = async () => { await fetchLayoutsFromHost(); openLayoutsModal(); };
+        footer.querySelector("#btn-pull").onclick = async () => { fetchLayoutsFromHost(); openLayoutsModal(); };
 
         const makeLayout = (blank) => {
             const nm = card.querySelector("#new-layout-name").value.trim() || `${blank ? "Blank" : "Layout"} ${layoutsDoc.layouts.length + 1}`;
@@ -1017,6 +1027,5 @@ window.addEventListener("DOMContentLoaded", () => {
 
     updateHeaderUI();
     renderCanvas();
-    fetchLayoutsFromHost();
     connectWebSocket();
 });

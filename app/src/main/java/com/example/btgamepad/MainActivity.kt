@@ -4,11 +4,9 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -21,17 +19,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -43,7 +36,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import com.example.btgamepad.ble.state.BleState
 import com.example.btgamepad.ble.state.BleUiEvent
@@ -55,13 +47,11 @@ import com.example.btgamepad.ui.GamepadLayoutCanvas
 import com.example.btgamepad.ui.LayoutManagerDialog
 import com.example.btgamepad.ui.ModeToggleSwitch
 import com.example.btgamepad.ui.OverlayDashboard
-import kotlinx.coroutines.delay
 import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var bleServer: BleGamepadServer
-    private lateinit var httpServer: DebugHttpServer
 
     private val SHIZUKU_PERMISSION_CODE = 5001
 
@@ -75,8 +65,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         DebugLogManager.i("MainActivity", "onCreate started")
         bleServer = BleGamepadServer(applicationContext)
-        httpServer = DebugHttpServer(8080, bleServer)
-        httpServer.start()
 
         // Initialize layout repository eagerly
         LayoutRepository.getInstance(applicationContext)
@@ -153,7 +141,6 @@ class MainActivity : ComponentActivity() {
         try {
             Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         } catch (_: Exception) {}
-        httpServer.stop()
         bleServer.release()
     }
 
@@ -196,26 +183,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-fun getDeviceIp(context: Context): String {
-    return try {
-        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val ip = wifiManager?.connectionInfo?.ipAddress ?: 0
-        if (ip != 0) {
-            String.format(
-                "%d.%d.%d.%d",
-                ip and 0xff,
-                ip shr 8 and 0xff,
-                ip shr 16 and 0xff,
-                ip shr 24 and 0xff
-            )
-        } else {
-            "0.0.0.0"
-        }
-    } catch (_: Exception) {
-        "0.0.0.0"
-    }
-}
-
 @SuppressLint("MissingPermission")
 @Composable
 fun GamepadScreen(
@@ -226,29 +193,17 @@ fun GamepadScreen(
 ) {
     val isConnected by bleServer.isConnected.collectAsState()
     val bleState by bleServer.bleState.collectAsState()
-    val currentBtName by bleServer.currentBluetoothName.collectAsState()
     val lastConnectedName by bleServer.lastConnectedName.collectAsState()
 
     val layoutRepo = remember { LayoutRepository.getInstance(context) }
     val layoutsDoc by layoutRepo.document.collectAsState()
     val activeLayout = layoutsDoc.activeLayout()
 
-    var showConnectDialog by remember { mutableStateOf(false) }
     var showLayoutManager by remember { mutableStateOf(false) }
     var isEditMode by remember { mutableStateOf(false) }
 
     val aggregator = remember {
-        GamepadInputAggregator { state ->
-            bleServer.sendReport(
-                buttons = state.buttons,
-                lx = state.lx,
-                ly = state.ly,
-                rx = state.rx,
-                ry = state.ry,
-                lt = state.lt,
-                rt = state.rt
-            )
-        }
+        GamepadInputAggregator { state -> bleServer.sendReport(state.toReport()) }
     }
     DisposableEffect(Unit) { onDispose { aggregator.clearAll() } }
 
@@ -271,14 +226,6 @@ fun GamepadScreen(
         }
         bleServer.start()
         event?.let { dispatchDuckEvent(it) }
-    }
-
-    if (showConnectDialog) {
-        ConnectDeviceDialog(
-            bleServer = bleServer,
-            context = context,
-            onDismiss = { showConnectDialog = false }
-        )
     }
 
     if (showLayoutManager) {
@@ -477,7 +424,7 @@ fun GamepadScreen(
                 )
 
                 Text(
-                    text = "BT: $currentBtName",
+                    text = "BT: $phoneName",
                     fontSize = 11.sp,
                     color = Color(0xFF81D4FA),
                     maxLines = 1,
@@ -486,14 +433,14 @@ fun GamepadScreen(
                 )
             }
 
-            // Right Corner Action Buttons: Disconnect (if connected) & Advanced Button
+            // Right Corner Action Buttons: Disconnect (if connected) & Bluetooth settings
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (isConnected) {
                     Button(
-                        onClick = { bleServer.disconnectDevice() },
+                        onClick = { bleServer.stateMachine.onUiEvent(BleUiEvent.Click) },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         shape = RoundedCornerShape(8.dp),
@@ -504,14 +451,18 @@ fun GamepadScreen(
                 }
 
                 Button(
-                    onClick = { showConnectDialog = true },
+                    onClick = {
+                        context.startActivity(
+                            Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E2E3E)),
                     border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF45455D)),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.height(34.dp)
                 ) {
-                    Text("Advanced", fontSize = 11.sp, color = Color.White)
+                    Text("Bluetooth Settings", fontSize = 11.sp, color = Color.White)
                 }
             }
         }
@@ -576,234 +527,4 @@ fun InstructionsDialog(
             TextButton(onClick = onDismiss) { Text("Got it") }
         }
     )
-}
-
-@SuppressLint("MissingPermission")
-@Composable
-fun ConnectDeviceDialog(
-    bleServer: BleGamepadServer,
-    context: Context,
-    onDismiss: () -> Unit
-) {
-    val bondedDevices = remember { mutableStateListOf<BluetoothDevice>().apply { addAll(bleServer.getBondedDevices()) } }
-    val discoveredDevices by bleServer.discoveredDevices.collectAsState()
-    val isScanning by bleServer.isScanning.collectAsState()
-    val isConnected by bleServer.isConnected.collectAsState()
-
-    LaunchedEffect(isConnected) {
-        if (isConnected) {
-            delay(1500)
-            onDismiss()
-        }
-    }
-
-    DisposableEffect(Unit) {
-        bleServer.startDiscovery()
-        onDispose {
-            bleServer.stopDiscovery()
-        }
-    }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = Color(0xFF22222E),
-            border = androidx.compose.foundation.BorderStroke(
-                width = if (isConnected) 2.5.dp else 1.dp,
-                color = if (isConnected) Color(0xFF00E676) else Color(0xFF3B3B4F)
-            ),
-            modifier = Modifier.fillMaxWidth().padding(12.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = {
-                        bondedDevices.clear()
-                        bondedDevices.addAll(bleServer.getBondedDevices())
-                        bleServer.startAdvertising()
-                        bleServer.startDiscovery()
-                    }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.LightGray)
-                    }
-
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "Bluetooth Gamepad Hosts",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Button(
-                            onClick = {
-                                bleServer.clearBondedDevices()
-                                bondedDevices.clear()
-                                bondedDevices.addAll(bleServer.getBondedDevices())
-                                Toast.makeText(context, "Cleared paired hosts", Toast.LENGTH_SHORT).show()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier.height(26.dp)
-                        ) {
-                            Text("Clear Paired Hosts", fontSize = 10.sp, color = Color.White)
-                        }
-                    }
-
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.LightGray)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                val bondedAddresses = bondedDevices.map { it.address }.toSet()
-                val unbondedDiscovered = discoveredDevices.filter { !bondedAddresses.contains(it.address) }
-
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 240.dp)
-                ) {
-                    if (bondedDevices.isNotEmpty()) {
-                        item {
-                            Text(
-                                text = "PAIRED HOSTS",
-                                fontSize = 11.sp,
-                                color = Color(0xFF90CAF9),
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(top = 4.dp, bottom = 4.dp, start = 4.dp)
-                            )
-                        }
-
-                        items(bondedDevices) { dev ->
-                            val isThisConnected = bleServer.connectedDevice?.address == dev.address
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        bleServer.pairAndConnect(dev)
-                                    }
-                                    .padding(vertical = 8.dp, horizontal = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(dev.name ?: "Host PC", color = Color.White, fontSize = 13.sp)
-                                    Text(dev.address, color = Color.Gray, fontSize = 10.sp)
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    if (isThisConnected) {
-                                        Text("Connected", color = Color(0xFF00E676), fontSize = 12.sp)
-                                    } else {
-                                        Text("Pair / Connect", color = Color(0xFF64B5F6), fontSize = 11.sp)
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            bleServer.unpairDevice(dev)
-                                            bondedDevices.remove(dev)
-                                            Toast.makeText(context, "Unpaired ${dev.name ?: dev.address}", Toast.LENGTH_SHORT).show()
-                                        },
-                                        modifier = Modifier.size(28.dp)
-                                    ) {
-                                        Icon(Icons.Default.Delete, contentDescription = "Unpair", tint = Color(0xFFEF5350), modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                            }
-                            HorizontalDivider(color = Color(0xFF333342))
-                        }
-                    }
-
-                    item {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 10.dp, bottom = 4.dp, start = 4.dp, end = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "AVAILABLE NEARBY (${unbondedDiscovered.size})",
-                                fontSize = 11.sp,
-                                color = Color(0xFFFFB300),
-                                fontWeight = FontWeight.Bold
-                            )
-                            if (isScanning) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(10.dp),
-                                        strokeWidth = 2.dp,
-                                        color = Color(0xFFFFB300)
-                                    )
-                                    Text("Scanning...", fontSize = 10.sp, color = Color.LightGray)
-                                }
-                            }
-                        }
-                    }
-
-                    if (unbondedDiscovered.isEmpty()) {
-                        item {
-                            Text(
-                                text = if (isScanning) "Searching for nearby hosts... Make PC discoverable." else "No other devices found. Tap Refresh to scan.",
-                                fontSize = 12.sp,
-                                color = Color.Gray,
-                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
-                            )
-                        }
-                    } else {
-                        items(unbondedDiscovered) { dev ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        bleServer.pairAndConnect(dev)
-                                    }
-                                    .padding(vertical = 8.dp, horizontal = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text(dev.name ?: "Unknown Device", color = Color.White, fontSize = 13.sp)
-                                    Text(dev.address, color = Color.Gray, fontSize = 10.sp)
-                                }
-                                Text("Pair & Connect", color = Color(0xFFFFB300), fontSize = 11.sp)
-                            }
-                            HorizontalDivider(color = Color(0xFF333342))
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Button(
-                    onClick = {
-                        try {
-                            val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                            }
-                            context.startActivity(intent)
-                        } catch (e: Exception) {
-                            DebugLogManager.e("MainActivity", "Failed to launch Settings", e)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3949AB)),
-                    contentPadding = PaddingValues(vertical = 6.dp)
-                ) {
-                    Text("Bluetooth Settings", fontSize = 11.sp)
-                }
-            }
-        }
-    }
 }

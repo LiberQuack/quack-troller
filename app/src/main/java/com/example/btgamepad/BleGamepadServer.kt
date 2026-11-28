@@ -18,7 +18,6 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import com.example.btgamepad.ble.AndroidBlePlatformDriver
 import com.example.btgamepad.ble.state.BleConnectionStateMachine
-import com.example.btgamepad.ble.state.BlePlatformActions
 import com.example.btgamepad.ble.state.BleState
 import com.example.btgamepad.ble.state.BleSystemEvent
 import com.example.btgamepad.ble.state.BleUiEvent
@@ -30,7 +29,6 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
@@ -39,154 +37,6 @@ enum class ControllerState {
     RECONNECTING, // Slow pulse ~1.0 Hz (actively targeting/reconnecting to host)
     PAIRING,      // Fast blink ~3.5 Hz (open discovery, accept all connections)
     CONNECTED     // Solid light (actively linked and streaming reports)
-}
-
-object XboxButtons {
-    // Official Xbox Series X (PID 0x0B13) BLE Report Bitmask
-    // Byte 13 (Report byte 14): Button 1 to 8 (A, B, [gap], X, Y, [gap], LB, RB)
-    const val A          = 1 shl 0  // Button 1 (bit 0 = 0x01)
-    const val B          = 1 shl 1  // Button 2 (bit 1 = 0x02)
-    const val C          = 1 shl 2  // Button 3 (bit 2 = 0x04) - DirectInput gap
-    const val X          = 1 shl 3  // Button 4 (bit 3 = 0x08)
-    const val Y          = 1 shl 4  // Button 5 (bit 4 = 0x10)
-    const val Z          = 1 shl 5  // Button 6 (bit 5 = 0x20) - DirectInput gap
-    const val LB         = 1 shl 6  // Button 7 (bit 6 = 0x40)
-    const val RB         = 1 shl 7  // Button 8 (bit 7 = 0x80)
-
-    // Byte 14 (Report byte 15): Button 9 to 15 (bit 7 is 1-bit padding)
-    const val LT_DIGITAL = 1 shl 8  // Button 9 (bit 0 = 0x01) - DirectInput gap
-    const val RT_DIGITAL = 1 shl 9  // Button 10 (bit 1 = 0x02) - DirectInput gap
-    const val VIEW       = 1 shl 10 // Button 11 (bit 2 = 0x04) (Select / Back)
-    const val MENU       = 1 shl 11 // Button 12 (bit 3 = 0x08) (Start)
-    const val GUIDE      = 1 shl 12 // Button 13 (bit 4 = 0x10) (Xbox Logo / Mode)
-    const val LSB        = 1 shl 13 // Button 14 (bit 5 = 0x20) (Left Stick Click / L3)
-    const val RSB        = 1 shl 14 // Button 15 (bit 6 = 0x40) (Right Stick Click / R3)
-
-    // Byte 15 (Report byte 16): Consumer Control (0x00B2)
-    const val SHARE      = 1 shl 15 // Usage 0x00B2 (Record / Share)
-
-    // Virtual D-Pad flags for internal Hat switch calculation
-    const val DPAD_UP    = 1 shl 16
-    const val DPAD_DOWN  = 1 shl 17
-    const val DPAD_LEFT  = 1 shl 18
-    const val DPAD_RIGHT = 1 shl 19
-}
-
-class GamepadState {
-    var buttons: Int = 0
-    var dpadHat: Byte = 0
-    var leftStickX: Int = 32768
-    var leftStickY: Int = 32768
-    var rightStickX: Int = 32768
-    var rightStickY: Int = 32768
-    var leftTrigger: Int = 0
-    var rightTrigger: Int = 0
-
-    fun buildReport(): ByteArray {
-        val report = ByteArray(16)
-
-        // Bytes 0-1: Left Thumbstick X (16-bit uint LE, centered at 32768 = 0x8000)
-        val lx = leftStickX.coerceIn(0, 65535)
-        report[0] = (lx and 0xFF).toByte()
-        report[1] = ((lx shr 8) and 0xFF).toByte()
-
-        // Bytes 2-3: Left Thumbstick Y (16-bit uint LE, centered at 32768 = 0x8000)
-        val ly = leftStickY.coerceIn(0, 65535)
-        report[2] = (ly and 0xFF).toByte()
-        report[3] = ((ly shr 8) and 0xFF).toByte()
-
-        // Bytes 4-5: Right Thumbstick X (16-bit uint LE, centered at 32768 = 0x8000)
-        val rx = rightStickX.coerceIn(0, 65535)
-        report[4] = (rx and 0xFF).toByte()
-        report[5] = ((rx shr 8) and 0xFF).toByte()
-
-        // Bytes 6-7: Right Thumbstick Y (16-bit uint LE, centered at 32768 = 0x8000)
-        val ry = rightStickY.coerceIn(0, 65535)
-        report[6] = (ry and 0xFF).toByte()
-        report[7] = ((ry shr 8) and 0xFF).toByte()
-
-        // Bytes 8-9: Left Trigger / Brake (10-bit LE: 0..1023) + 6 padding bits
-        val lt = leftTrigger.coerceIn(0, 1023)
-        report[8] = (lt and 0xFF).toByte()
-        report[9] = ((lt shr 8) and 0x03).toByte()
-
-        // Bytes 10-11: Right Trigger / Accelerator (10-bit LE: 0..1023) + 6 padding bits
-        val rt = rightTrigger.coerceIn(0, 1023)
-        report[10] = (rt and 0xFF).toByte()
-        report[11] = ((rt shr 8) and 0x03).toByte()
-
-        // Byte 12: Hat Switch / D-Pad (4-bit: 1..8, 0=neutral) + 4 padding bits
-        val hat = if (dpadHat != 0.toByte()) {
-            dpadHat.toInt() and 0x0F
-        } else {
-            calculateHat(buttons).toInt() and 0x0F
-        }
-        report[12] = (hat and 0x0F).toByte()
-
-        // Byte 13: Button 1 to 8 (A, B, [gap], X, Y, [gap], LB, RB)
-        // Bit 0: Button 1 (A = 0x01)
-        // Bit 1: Button 2 (B = 0x02)
-        // Bit 2: Button 3 (gap = 0)
-        // Bit 3: Button 4 (X = 0x08)
-        // Bit 4: Button 5 (Y = 0x10)
-        // Bit 5: Button 6 (gap = 0)
-        // Bit 6: Button 7 (LB = 0x40)
-        // Bit 7: Button 8 (RB = 0x80)
-        var b13 = 0
-        if ((buttons and BleGamepadServer.BTN_A) != 0)  b13 = b13 or (1 shl 0)
-        if ((buttons and BleGamepadServer.BTN_B) != 0)  b13 = b13 or (1 shl 1)
-        if ((buttons and BleGamepadServer.BTN_X) != 0)  b13 = b13 or (1 shl 3)
-        if ((buttons and BleGamepadServer.BTN_Y) != 0)  b13 = b13 or (1 shl 4)
-        if ((buttons and BleGamepadServer.BTN_LB) != 0) b13 = b13 or (1 shl 6)
-        if ((buttons and BleGamepadServer.BTN_RB) != 0) b13 = b13 or (1 shl 7)
-        report[13] = b13.toByte()
-
-        // Byte 14: Button 9 to 15 + 1 padding bit
-        // Bit 0: Button 9 (gap = 0)
-        // Bit 1: Button 10 (gap = 0)
-        // Bit 2: Button 11 (View = 0x04)
-        // Bit 3: Button 12 (Menu = 0x08)
-        // Bit 4: Button 13 (Guide = 0x10)
-        // Bit 5: Button 14 (LSB = 0x20)
-        // Bit 6: Button 15 (RSB = 0x40)
-        // Bit 7: padding (0)
-        var b14 = 0
-        if ((buttons and BleGamepadServer.BTN_VIEW) != 0)  b14 = b14 or (1 shl 2)
-        if ((buttons and BleGamepadServer.BTN_MENU) != 0)  b14 = b14 or (1 shl 3)
-        if ((buttons and BleGamepadServer.BTN_GUIDE) != 0) b14 = b14 or (1 shl 4)
-        if ((buttons and BleGamepadServer.BTN_LSB) != 0)   b14 = b14 or (1 shl 5)
-        if ((buttons and BleGamepadServer.BTN_RSB) != 0)   b14 = b14 or (1 shl 6)
-        report[14] = (b14 and 0x7F).toByte()
-
-        // Byte 15: Consumer Button (Usage 0x00B2 - Record / Share) + 7 padding bits
-        // Bit 0: Share (0x01)
-        var b15 = 0
-        if ((buttons and BleGamepadServer.BTN_SHARE) != 0) b15 = b15 or (1 shl 0)
-        report[15] = (b15 and 0x01).toByte()
-
-        return report
-    }
-
-    companion object {
-        fun calculateHat(buttons: Int): Byte {
-            val up = (buttons and XboxButtons.DPAD_UP) != 0
-            val down = (buttons and XboxButtons.DPAD_DOWN) != 0
-            val left = (buttons and XboxButtons.DPAD_LEFT) != 0
-            val right = (buttons and XboxButtons.DPAD_RIGHT) != 0
-
-            return when {
-                up && right -> 2.toByte()
-                down && right -> 4.toByte()
-                down && left -> 6.toByte()
-                up && left -> 8.toByte()
-                up -> 1.toByte()
-                right -> 3.toByte()
-                down -> 5.toByte()
-                left -> 7.toByte()
-                else -> 0.toByte()
-            }
-        }
-    }
 }
 
 @SuppressLint("MissingPermission")
@@ -203,17 +53,7 @@ class BleGamepadServer(private val context: Context) {
     private var inputReportChar: BluetoothGattCharacteristic? = null
     private var outputReportChar: BluetoothGattCharacteristic? = null
 
-    // Neutral 16-byte initial state (Sticks at 32768 = 0x8000 -> LE [0x00, 0x80])
-    private var lastReportBytes = ByteArray(16).apply {
-        this[0] = 0x00
-        this[1] = 0x80.toByte()
-        this[2] = 0x00
-        this[3] = 0x80.toByte()
-        this[4] = 0x00
-        this[5] = 0x80.toByte()
-        this[6] = 0x00
-        this[7] = 0x80.toByte()
-    }
+    private var lastReportBytes = GamepadState().buildReport()
 
     private val _connectionStatus = MutableStateFlow("Idle")
     val connectionStatus: StateFlow<String> = _connectionStatus.asStateFlow()
@@ -272,20 +112,6 @@ class BleGamepadServer(private val context: Context) {
     private val _isAdvertising = MutableStateFlow(false)
     val isAdvertising: StateFlow<Boolean> = _isAdvertising.asStateFlow()
 
-    // Discovery / Scan state
-    private val _discoveredDevices = MutableStateFlow<List<BluetoothDevice>>(emptyList())
-    val discoveredDevices: StateFlow<List<BluetoothDevice>> = _discoveredDevices.asStateFlow()
-
-    private val _isScanning = MutableStateFlow(false)
-    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
-
-    private val discoveredMap = ConcurrentHashMap<String, BluetoothDevice>()
-
-    // Track original device name so it can be restored on exit
-    private var originalAdapterName: String?
-        get() = prefs.getString("original_adapter_name", null)
-        set(value) = prefs.edit().putString("original_adapter_name", value).apply()
-
     private val _lastConnectedName = MutableStateFlow<String>(prefs.getString("last_connected_name", "") ?: "")
     val lastConnectedName: StateFlow<String> = _lastConnectedName.asStateFlow()
 
@@ -317,18 +143,6 @@ class BleGamepadServer(private val context: Context) {
                 .putString(AndroidBlePlatformDriver.KEY_LAST_DEVICE, device.address)
                 .apply()
             DebugLogManager.d(TAG, "Updated last connected: $name (${device.address})")
-        }
-    }
-
-    fun updateLastConnectedName(name: String, address: String? = null) {
-        if (name.isNotEmpty() && name != "Unknown") {
-            _lastConnectedName.value = name
-            val editor = prefs.edit().putString("last_connected_name", name)
-            if (address != null) {
-                lastConnectedAddress = address
-                editor.putString("last_connected_address", address)
-            }
-            editor.apply()
         }
     }
 
@@ -377,34 +191,9 @@ class BleGamepadServer(private val context: Context) {
         }
     }
 
-    private val _currentBluetoothName = MutableStateFlow<String>(CONTROLLER_NAME)
-    val currentBluetoothName: StateFlow<String> = _currentBluetoothName.asStateFlow()
-
     @Volatile
     private var isStarted = false
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-
-    // Realtime gamepad input states
-    var currentButtons: Int = 0
-        private set
-    var currentLx: Float = 0f
-        private set
-    var currentLy: Float = 0f
-        private set
-    var currentRx: Float = 0f
-        private set
-    var currentRy: Float = 0f
-        private set
-    var currentLt: Float = 0f
-        private set
-    var currentRt: Float = 0f
-        private set
-
-    val reportsSentCount = AtomicLong(0)
-    var lastSendSuccess: Boolean = false
-        private set
-    var lastSendTimeMs: Long = 0L
-        private set
 
     // Hosts that enabled notifications on the HID Input Report, keyed by address. Other GATT
     // clients of the phone (smart glasses, watches...) never subscribe to it and must be ignored.
@@ -642,48 +431,11 @@ class BleGamepadServer(private val context: Context) {
             0x02.toByte(), 0xc0.toByte(), 0xc0.toByte()
         )
 
-        const val BTN_A          = XboxButtons.A
-        const val BTN_B          = XboxButtons.B
-        const val BTN_X          = XboxButtons.X
-        const val BTN_Y          = XboxButtons.Y
-        const val BTN_LB         = XboxButtons.LB
-        const val BTN_RB         = XboxButtons.RB
-        const val BTN_VIEW       = XboxButtons.VIEW
-        const val BTN_SELECT     = XboxButtons.VIEW
-        const val BTN_MENU       = XboxButtons.MENU
-        const val BTN_START      = XboxButtons.MENU
-        const val BTN_GUIDE      = XboxButtons.GUIDE
-        const val BTN_MODE       = XboxButtons.GUIDE
-        const val BTN_LSB        = XboxButtons.LSB
-        const val BTN_L3         = XboxButtons.LSB
-        const val BTN_RSB        = XboxButtons.RSB
-        const val BTN_R3         = XboxButtons.RSB
-        const val BTN_DPAD_UP    = XboxButtons.DPAD_UP
-        const val BTN_DPAD_DOWN  = XboxButtons.DPAD_DOWN
-        const val BTN_DPAD_LEFT  = XboxButtons.DPAD_LEFT
-        const val BTN_DPAD_RIGHT = XboxButtons.DPAD_RIGHT
-        const val BTN_SHARE      = XboxButtons.SHARE
-
-        // Deprecated aliases / fallbacks
-        const val BTN_LT         = 0
-        const val BTN_RT         = 0
-        const val BTN_C          = 0
-        const val BTN_Z          = 0
-        const val BTN_EXTRA      = XboxButtons.SHARE
     }
 
-    private val discoveryReceiver = object : BroadcastReceiver() {
+    private val bluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                BluetoothDevice.ACTION_FOUND -> {
-                    val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
-                    if (device != null) {
-                        val addr = device.address
-                        discoveredMap[addr] = device
-                        _discoveredDevices.value = discoveredMap.values.toList()
-                        DebugLogManager.d(TAG, "Discovered device: ${device.name ?: "Unknown"} ($addr)")
-                    }
-                }
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
                     val adapterState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                     if (adapterState != BluetoothAdapter.STATE_TURNING_OFF) {
@@ -691,14 +443,6 @@ class BleGamepadServer(private val context: Context) {
                     }
                     DebugLogManager.i(TAG, "Bluetooth turning off -> deactivating controller and closing GATT server")
                     stateMachine.onSystemEvent(BleSystemEvent.AdapterOff)
-                }
-                BluetoothAdapter.ACTION_DISCOVERY_STARTED -> {
-                    _isScanning.value = true
-                    DebugLogManager.i(TAG, "Bluetooth inquiry discovery started")
-                }
-                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
-                    _isScanning.value = false
-                    DebugLogManager.i(TAG, "Bluetooth inquiry discovery finished")
                 }
                 BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
@@ -1199,36 +943,14 @@ class BleGamepadServer(private val context: Context) {
         isStarted = true
 
         val filter = IntentFilter().apply {
-            addAction(BluetoothDevice.ACTION_FOUND)
-            addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED)
-            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
-        context.registerReceiver(discoveryReceiver, filter)
+        context.registerReceiver(bluetoothReceiver, filter)
         validateLastConnected()
-
-        try {
-            val liveName = ad.name ?: ""
-            if (originalAdapterName == null) {
-                if (!liveName.contains("Xbox Wireless Controller")) {
-                    originalAdapterName = liveName
-                    DebugLogManager.i(TAG, "Saved original adapter name in prefs: '$originalAdapterName'")
-                } else {
-                    originalAdapterName = "Android Device"
-                    DebugLogManager.i(TAG, "Initialized fallback original adapter name: '$originalAdapterName'")
-                }
-            }
-
-            _currentBluetoothName.value = CONTROLLER_NAME
-            DebugLogManager.i(TAG, "BLE GAP Device Name configured as: '$CONTROLLER_NAME'")
-        } catch (e: Exception) {
-            DebugLogManager.w(TAG, "Could not check adapter name on start: ${e.message}")
-            _currentBluetoothName.value = CONTROLLER_NAME
-        }
 
         advertiser = ad.bluetoothLeAdvertiser
         _controllerState.value = ControllerState.OFF
@@ -1245,7 +967,6 @@ class BleGamepadServer(private val context: Context) {
         _connectionStatus.value = "Disconnected"
 
         // 1. Immediately halt advertising
-        stopDiscovery()
         stopAdvertising()
 
         val dev = connectedDevice
@@ -1283,9 +1004,8 @@ class BleGamepadServer(private val context: Context) {
     fun release() {
         stop()
         try {
-            context.unregisterReceiver(discoveryReceiver)
+            context.unregisterReceiver(bluetoothReceiver)
         } catch (_: Exception) {}
-        restoreOriginalDeviceName()
         try {
             gattServer?.clearServices()
             gattServer?.close()
@@ -1599,95 +1319,8 @@ class BleGamepadServer(private val context: Context) {
         _isAdvertising.value = false
     }
 
-    fun startDiscovery() {
-        val ad = adapter ?: return
-        if (ad.isDiscovering) {
-            ad.cancelDiscovery()
-        }
-        discoveredMap.clear()
-        _discoveredDevices.value = emptyList()
-        val started = ad.startDiscovery()
-        DebugLogManager.i(TAG, "startDiscovery initiated: $started")
-    }
-
-    fun stopDiscovery() {
-        val ad = adapter ?: return
-        if (ad.isDiscovering) {
-            ad.cancelDiscovery()
-            DebugLogManager.i(TAG, "cancelDiscovery called")
-        }
-        _isScanning.value = false
-    }
-
-    fun unpairDevice(device: BluetoothDevice) {
-        try {
-            val removeBondMethod = device.javaClass.getMethod("removeBond")
-            val res = removeBondMethod.invoke(device)
-            DebugLogManager.i(TAG, "removeBond for ${device.name ?: device.address} returned: $res")
-        } catch (e: Exception) {
-            DebugLogManager.w(TAG, "Failed to removeBond for ${device.address}: ${e.message}")
-        }
-        onDeviceUnbonded(device)
-    }
-
-    fun clearBondedDevices() {
-        try {
-            val bonded = adapter?.bondedDevices
-            DebugLogManager.i(TAG, "Clearing ${bonded?.size ?: 0} bonded devices via reflection...")
-            bonded?.forEach { dev ->
-                disconnectAudioProfiles(dev)
-                unpairDevice(dev)
-            }
-            clearLastConnected()
-        } catch (e: Exception) {
-            DebugLogManager.w(TAG, "clearBondedDevices exception: ${e.message}")
-        }
-    }
-
-    fun isConnectionActive(): Boolean {
-        val dev = connectedDevice ?: return false
-        if (!_isConnected.value || _controllerState.value != ControllerState.CONNECTED) return false
-        return try {
-            val isConnectedMethod = dev.javaClass.getMethod("isConnected")
-            (isConnectedMethod.invoke(dev) as? Boolean) == true
-        } catch (_: Exception) {
-            _isConnected.value
-        }
-    }
-
-    fun onGuideShortPress() {
-        DebugLogManager.i(TAG, "onGuideShortPress -> forwarding to BleConnectionStateMachine Click")
-        stateMachine.onUiEvent(BleUiEvent.Click)
-    }
-
-    fun onGuideLongPress() {
-        DebugLogManager.i(TAG, "onGuideLongPress -> forwarding to BleConnectionStateMachine LongClick")
-        stateMachine.onUiEvent(BleUiEvent.LongClick)
-    }
-
-    fun disconnectDevice() {
-        DebugLogManager.i(TAG, "disconnectDevice -> forwarding to BleConnectionStateMachine Click")
-        stateMachine.onUiEvent(BleUiEvent.Click)
-    }
-
-    fun getBondedDevices(): List<BluetoothDevice> {
+    private fun getBondedDevices(): List<BluetoothDevice> {
         return adapter?.bondedDevices?.toList() ?: emptyList()
-    }
-
-    fun restoreOriginalDeviceName(): Boolean {
-        val original = originalAdapterName ?: return false
-        return try {
-            DebugLogManager.i(TAG, "Restoring Bluetooth adapter name to '$original'")
-            val ok = adapter?.setName(original) ?: false
-            if (ok) {
-                _currentBluetoothName.value = original
-                prefs.edit().remove("original_adapter_name").apply()
-            }
-            ok
-        } catch (e: Exception) {
-            DebugLogManager.e(TAG, "Failed to restore Bluetooth name", e)
-            false
-        }
     }
 
     fun disconnectDeviceInternal() {
@@ -1700,7 +1333,6 @@ class BleGamepadServer(private val context: Context) {
         _connectionStatus.value = "Disconnected"
 
         stopAdvertising()
-        stopDiscovery()
 
         val dev = connectedDevice
         val hostClients = (hidHosts.values + listOfNotNull(dev)).distinctBy { it.address }
@@ -1734,25 +1366,7 @@ class BleGamepadServer(private val context: Context) {
         inputReportChar = null
         outputReportChar = null
 
-        // Reset inputs
-        currentButtons = 0
-        currentLx = 0f
-        currentLy = 0f
-        currentRx = 0f
-        currentRy = 0f
-        currentLt = 0f
-        currentRt = 0f
-        lastReportBytes = ByteArray(16).apply {
-            this[0] = 0x00
-            this[1] = 0x80.toByte()
-            this[2] = 0x00
-            this[3] = 0x80.toByte()
-            this[4] = 0x00
-            this[5] = 0x80.toByte()
-            this[6] = 0x00
-            this[7] = 0x80.toByte()
-        }
-        lastSendSuccess = false
+        lastReportBytes = GamepadState().buildReport()
         pendingReport.set(null)
         isNotificationInFlight.set(false)
     }
@@ -1780,8 +1394,7 @@ class BleGamepadServer(private val context: Context) {
         }
     }
 
-    fun connectToDevice(targetDevice: BluetoothDevice): Boolean {
-        stopDiscovery()
+    private fun connectToDevice(targetDevice: BluetoothDevice) {
         candidateHostAddress = targetDevice.address
         _controllerState.value = ControllerState.RECONNECTING
         _connectionStatus.value = "Advertising for: ${targetDevice.name ?: targetDevice.address}"
@@ -1789,87 +1402,15 @@ class BleGamepadServer(private val context: Context) {
         ensureGattServer {
             startAdvertising(directTarget = targetDevice.address)
         }
-        return true
     }
 
-    fun pairAndConnect(targetDevice: BluetoothDevice): Boolean {
-        stopDiscovery()
-        isPairingActive = true
-        _controllerState.value = ControllerState.PAIRING
-        startAdvertising()
-        return if (targetDevice.bondState == BluetoothDevice.BOND_BONDED) {
-            connectToDevice(targetDevice)
-        } else {
-            targetDevice.createBond()
-        }
-    }
-
-    // 16-bit Thumbstick mapping: [-1.0f .. +1.0f] -> [0 .. 65535], neutral center = 32768 (0x8000)
-    fun toStick16(v: Float): Int =
-        ((v.coerceIn(-1f, 1f) * 32767.5f) + 32767.5f).roundToInt().coerceIn(0, 65535)
-
-    // 10-bit Trigger mapping: [0.0f .. 1.0f] -> [0 .. 1023]
-    fun toTrigger10(v: Float): Int =
-        (v.coerceIn(0f, 1f) * 1023f).roundToInt().coerceIn(0, 1023)
-
-    // Backward compatibility aliases
-    fun toAxis(v: Float): Byte =
-        ((v.coerceIn(-1f, 1f) * 127.5f) + 127.5f).roundToInt().coerceIn(0, 255).toByte()
-
-    fun toTrigger(v: Float): Byte =
-        (v.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255).toByte()
-
-    fun buildReportBytes(
-        buttons: Int,
-        lx: Float,
-        ly: Float,
-        rx: Float,
-        ry: Float,
-        lt: Float,
-        rt: Float,
-        dpadHat: Byte = 0
-    ): ByteArray {
-        val state = GamepadState().apply {
-            this.buttons = buttons
-            this.dpadHat = dpadHat
-            this.leftStickX = toStick16(lx)
-            this.leftStickY = toStick16(ly)
-            this.rightStickX = toStick16(rx)
-            this.rightStickY = toStick16(ry)
-            this.leftTrigger = toTrigger10(lt)
-            this.rightTrigger = toTrigger10(rt)
-        }
-        return state.buildReport()
-    }
-
-    fun sendReport(
-        buttons: Int,
-        lx: Float,
-        ly: Float,
-        rx: Float,
-        ry: Float,
-        lt: Float,
-        rt: Float,
-        dpadHat: Byte = 0
-    ): Boolean {
-        currentButtons = buttons
-        currentLx = lx
-        currentLy = ly
-        currentRx = rx
-        currentRy = ry
-        currentLt = lt
-        currentRt = rt
-
+    fun sendReport(report: ByteArray): Boolean {
         if (!_isConnected.value || _controllerState.value == ControllerState.OFF) {
-            lastSendSuccess = false
             return false
         }
-
-        // 1. Build the 16-byte payload
-        val report = buildReportBytes(buttons, lx, ly, rx, ry, lt, rt, dpadHat)
         lastReportBytes = report
 
-        // 2. Put into atomic slot (overwrites stale input instantly)
+        // Atomic slot: a newer report overwrites a stale one that hasn't been sent yet
         pendingReport.set(report)
 
         val now = System.currentTimeMillis()
@@ -1883,11 +1424,7 @@ class BleGamepadServer(private val context: Context) {
             flushPendingReport()
         }
 
-        val success = _isConnected.value && inputReportChar != null
-        reportsSentCount.incrementAndGet()
-        lastSendSuccess = success
-        lastSendTimeMs = now
-        return success
+        return _isConnected.value && inputReportChar != null
     }
 
     private fun flushPendingReport() {

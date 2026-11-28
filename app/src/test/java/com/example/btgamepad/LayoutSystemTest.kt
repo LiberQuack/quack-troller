@@ -91,15 +91,15 @@ class LayoutSystemTest {
         // Press A on both a single button and the 4-button pad
         aggregator.updateWidget("btn_a", WidgetInputContribution.fromSingleInput(GamepadInput.A, true))
         aggregator.updateWidget("pad_abxy", WidgetInputContribution.fromSingleInput(GamepadInput.A, true))
-        assertTrue((latest.buttons and BleGamepadServer.BTN_A) != 0)
+        assertTrue((latest.buttons and XboxButtons.A) != 0)
 
         // Release one -> A remains pressed
         aggregator.updateWidget("btn_a", WidgetInputContribution())
-        assertTrue((latest.buttons and BleGamepadServer.BTN_A) != 0)
+        assertTrue((latest.buttons and XboxButtons.A) != 0)
 
         // Release second -> A is released
         aggregator.updateWidget("pad_abxy", WidgetInputContribution())
-        assertEquals(0, latest.buttons and BleGamepadServer.BTN_A)
+        assertEquals(0, latest.buttons and XboxButtons.A)
 
         // Combine floating LT (0.42f) with analog double-tap RT (1.0f) and partial RT (0.3f)
         aggregator.updateWidget("shoulder_l", WidgetInputContribution(lt = 0.42f))

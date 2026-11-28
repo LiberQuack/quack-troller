@@ -1,6 +1,6 @@
 package com.example.btgamepad.layout
 
-import com.example.btgamepad.BleGamepadServer
+import com.example.btgamepad.XboxButtons
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -14,24 +14,24 @@ enum class GamepadInput(
     val isRightTrigger: Boolean = false,
     val defaultColorHex: Long
 ) {
-    A("A", "A", "A Button", BleGamepadServer.BTN_A, defaultColorHex = 0xFF4CAF50),
-    B("B", "B", "B Button", BleGamepadServer.BTN_B, defaultColorHex = 0xFFF44336),
-    X("X", "X", "X Button", BleGamepadServer.BTN_X, defaultColorHex = 0xFF2196F3),
-    Y("Y", "Y", "Y Button", BleGamepadServer.BTN_Y, defaultColorHex = 0xFFFFEB3B),
-    LB("LB", "LB", "Left Bumper (LB)", BleGamepadServer.BTN_LB, defaultColorHex = 0xFF78909C),
-    RB("RB", "RB", "Right Bumper (RB)", BleGamepadServer.BTN_RB, defaultColorHex = 0xFF78909C),
+    A("A", "A", "A Button", XboxButtons.A, defaultColorHex = 0xFF4CAF50),
+    B("B", "B", "B Button", XboxButtons.B, defaultColorHex = 0xFFF44336),
+    X("X", "X", "X Button", XboxButtons.X, defaultColorHex = 0xFF2196F3),
+    Y("Y", "Y", "Y Button", XboxButtons.Y, defaultColorHex = 0xFFFFEB3B),
+    LB("LB", "LB", "Left Bumper (LB)", XboxButtons.LB, defaultColorHex = 0xFF78909C),
+    RB("RB", "RB", "Right Bumper (RB)", XboxButtons.RB, defaultColorHex = 0xFF78909C),
     LT("LT", "LT", "Left Trigger (LT)", 0, isLeftTrigger = true, defaultColorHex = 0xFFFF9800),
     RT("RT", "RT", "Right Trigger (RT)", 0, isRightTrigger = true, defaultColorHex = 0xFFFF9800),
-    VIEW("VIEW", "VIEW", "View / Select", BleGamepadServer.BTN_VIEW, defaultColorHex = 0xFF7E57C2),
-    MENU("MENU", "MENU", "Menu / Start", BleGamepadServer.BTN_MENU, defaultColorHex = 0xFF7E57C2),
-    GUIDE("GUIDE", "GUIDE", "Guide / Home", BleGamepadServer.BTN_GUIDE, defaultColorHex = 0xFF00E676),
-    SHARE("SHARE", "SHARE", "Share", BleGamepadServer.BTN_SHARE, defaultColorHex = 0xFF7E57C2),
-    L3("L3", "L3", "Left Stick Click (L3)", BleGamepadServer.BTN_LSB, defaultColorHex = 0xFF3949AB),
-    R3("R3", "R3", "Right Stick Click (R3)", BleGamepadServer.BTN_RSB, defaultColorHex = 0xFF3949AB),
-    DPAD_UP("DPAD_UP", "▲", "D-Pad Up", BleGamepadServer.BTN_DPAD_UP, defaultColorHex = 0xFFEEEEEE),
-    DPAD_DOWN("DPAD_DOWN", "▼", "D-Pad Down", BleGamepadServer.BTN_DPAD_DOWN, defaultColorHex = 0xFFEEEEEE),
-    DPAD_LEFT("DPAD_LEFT", "◀", "D-Pad Left", BleGamepadServer.BTN_DPAD_LEFT, defaultColorHex = 0xFFA0A0A0),
-    DPAD_RIGHT("DPAD_RIGHT", "▶", "D-Pad Right", BleGamepadServer.BTN_DPAD_RIGHT, defaultColorHex = 0xFFA0A0A0);
+    VIEW("VIEW", "VIEW", "View / Select", XboxButtons.VIEW, defaultColorHex = 0xFF7E57C2),
+    MENU("MENU", "MENU", "Menu / Start", XboxButtons.MENU, defaultColorHex = 0xFF7E57C2),
+    GUIDE("GUIDE", "GUIDE", "Guide / Home", XboxButtons.GUIDE, defaultColorHex = 0xFF00E676),
+    SHARE("SHARE", "SHARE", "Share", XboxButtons.SHARE, defaultColorHex = 0xFF7E57C2),
+    L3("L3", "L3", "Left Stick Click (L3)", XboxButtons.LSB, defaultColorHex = 0xFF3949AB),
+    R3("R3", "R3", "Right Stick Click (R3)", XboxButtons.RSB, defaultColorHex = 0xFF3949AB),
+    DPAD_UP("DPAD_UP", "▲", "D-Pad Up", XboxButtons.DPAD_UP, defaultColorHex = 0xFFEEEEEE),
+    DPAD_DOWN("DPAD_DOWN", "▼", "D-Pad Down", XboxButtons.DPAD_DOWN, defaultColorHex = 0xFFEEEEEE),
+    DPAD_LEFT("DPAD_LEFT", "◀", "D-Pad Left", XboxButtons.DPAD_LEFT, defaultColorHex = 0xFFA0A0A0),
+    DPAD_RIGHT("DPAD_RIGHT", "▶", "D-Pad Right", XboxButtons.DPAD_RIGHT, defaultColorHex = 0xFFA0A0A0);
 
     companion object {
         fun fromId(id: String?): GamepadInput? =

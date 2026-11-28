@@ -9,15 +9,16 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Response},
-    routing::{get, post},
-    Json, Router,
+    http::{header, HeaderMap, HeaderValue},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
 };
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
-use layouts::{default_layouts_path, load_or_create_layouts, now_ms, save_layouts_sync, LayoutsDocument};
-use serde::{Deserialize, Serialize};
+use layouts::{default_layouts_path, load_layouts, save_layouts};
+use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
-use uinput::{buttons, GamepadReport, VirtualGamepad};
+use uinput::{VirtualGamepad, NEUTRAL_REPORT};
 use tokio::sync::{broadcast, RwLock};
 
 // Embedded static web fallback assets
@@ -174,29 +175,6 @@ impl SlotManager {
         entry.last_active_ms = now_ms();
         entry.gamepad.clone()
     }
-
-    pub fn summaries(&self) -> Vec<SlotStatus> {
-        self.slots
-            .iter()
-            .map(|s| SlotStatus {
-                slot: s.slot,
-                device_name: s.device_name.clone(),
-                connected: s.connected,
-                has_virtual_device: s.gamepad.is_some(),
-            })
-            .collect()
-    }
-
-    pub fn primary_or_create_synthetic_gamepad(&mut self) -> Option<Arc<VirtualGamepad>> {
-        if let Some(pad) = self.slots.iter().find_map(|s| s.gamepad.clone()) {
-            return Some(pad);
-        }
-        if !self.uinput_enabled {
-            return None;
-        }
-        let (_, _, _, pad, _) = self.assign_slot("synthetic-http");
-        pad
-    }
 }
 
 fn create_slot_gamepad(device_name: &str) -> Option<Arc<VirtualGamepad>> {
@@ -216,6 +194,10 @@ fn is_valid_client_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn generate_client_id() -> String {
@@ -249,47 +231,9 @@ pub struct AppState {
     pub web_dir: PathBuf,
     pub active_clients: AtomicUsize,
     pub total_reports: AtomicU64,
-    pub layouts: RwLock<LayoutsDocument>,
+    pub layouts: RwLock<Value>,
     pub layouts_path: PathBuf,
     pub layouts_tx: broadcast::Sender<String>,
-}
-
-#[derive(Serialize, Clone)]
-pub struct SlotStatus {
-    pub slot: usize,
-    pub device_name: String,
-    pub connected: bool,
-    pub has_virtual_device: bool,
-}
-
-#[derive(Serialize)]
-struct StatusResponse {
-    status: &'static str,
-    virtual_gamepad_enabled: bool,
-    active_clients: usize,
-    total_reports_received: u64,
-    active_layout: String,
-    layout_count: usize,
-    slots: Vec<SlotStatus>,
-}
-
-#[derive(Serialize)]
-struct WsLayoutsSyncMsg<'a> {
-    #[serde(rename = "type")]
-    msg_type: &'static str,
-    data: &'a LayoutsDocument,
-}
-
-#[derive(Serialize)]
-struct WsClientSlotMsg<'a> {
-    #[serde(rename = "type")]
-    msg_type: &'static str,
-    slot: usize,
-    #[serde(rename = "deviceName")]
-    device_name: &'a str,
-    #[serde(rename = "clientId")]
-    client_id: &'a str,
-    reclaimed: bool,
 }
 
 #[derive(Deserialize)]
@@ -297,7 +241,11 @@ struct WsControlMessage {
     #[serde(rename = "type")]
     msg_type: String,
     #[serde(default)]
-    data: Option<LayoutsDocument>,
+    data: Value,
+}
+
+fn layouts_sync_msg(doc: &Value) -> String {
+    serde_json::json!({ "type": "layouts_sync", "data": doc }).to_string()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -356,7 +304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let show_gui = !cli.terminal_only && has_display;
 
     let layouts_path = cli.layouts_file.unwrap_or_else(default_layouts_path);
-    let initial_layouts = load_or_create_layouts(&layouts_path);
+    let initial_layouts = load_layouts(&layouts_path);
     let (layouts_tx, _) = broadcast::channel::<String>(32);
 
     let state = Arc::new(AppState {
@@ -384,10 +332,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/index.html", get(serve_index))
             .route("/style.css", get(serve_style))
             .route("/gamepad.js", get(serve_js))
-            .route("/layouts", get(get_layouts_handler).put(put_layouts_handler).post(put_layouts_handler))
             .route("/ws", get(ws_handler))
-            .route("/status", get(status_handler))
-            .route("/button", post(synthetic_button_handler))
             .layer(tower_http::cors::CorsLayer::permissive())
             .with_state(server_state);
 
@@ -431,158 +376,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn update_and_broadcast_layouts(state: &AppState, incoming: LayoutsDocument) -> LayoutsDocument {
-    let mut normalized = incoming.normalized();
-    normalized.updated_at = now_ms();
-
-    {
-        let mut guard = state.layouts.write().await;
-        *guard = normalized.clone();
-    }
-
-    if let Err(e) = save_layouts_sync(&state.layouts_path, &normalized) {
+async fn update_and_broadcast_layouts(state: &AppState, doc: Value) {
+    if let Err(e) = save_layouts(&state.layouts_path, &doc) {
         warn!("Failed to save layouts to {}: {}", state.layouts_path.display(), e);
     }
-
-    if let Ok(msg) = serde_json::to_string(&WsLayoutsSyncMsg {
-        msg_type: "layouts_sync",
-        data: &normalized,
-    }) {
-        let _ = state.layouts_tx.send(msg);
-    }
-
-    normalized
+    let msg = layouts_sync_msg(&doc);
+    *state.layouts.write().await = doc;
+    let _ = state.layouts_tx.send(msg);
 }
 
-async fn get_layouts_handler(State(state): State<Arc<AppState>>) -> Json<LayoutsDocument> {
-    let doc = state.layouts.read().await.clone();
-    Json(doc)
-}
-
-async fn put_layouts_handler(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<LayoutsDocument>,
-) -> Json<LayoutsDocument> {
-    let saved = update_and_broadcast_layouts(&state, payload).await;
-    Json(saved)
+// Files in --web-dir take precedence so the web client can be edited without rebuilding
+async fn serve_asset(state: &AppState, name: &str, embedded: &str, content_type: &'static str) -> Response {
+    let body = tokio::fs::read_to_string(state.web_dir.join(name))
+        .await
+        .unwrap_or_else(|_| embedded.to_string());
+    (
+        [(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-store")],
+        body,
+    )
+        .into_response()
 }
 
 async fn serve_index(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
-    let local_file = state.web_dir.join("index.html");
-    let html = if local_file.exists() {
-        tokio::fs::read_to_string(local_file).await.unwrap_or_else(|_| EMBEDDED_INDEX_HTML.to_string())
-    } else {
-        EMBEDDED_INDEX_HTML.to_string()
-    };
-
-    let mut resp = Html(html).into_response();
-    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-
-    if extract_cookie(&headers, CLIENT_COOKIE_NAME).is_none() {
-        let new_id = generate_client_id();
-        if let Ok(cookie_val) = HeaderValue::from_str(&format!(
-            "{}={}; Path=/; Max-Age=2592000; SameSite=Lax",
-            CLIENT_COOKIE_NAME, new_id
-        )) {
-            resp.headers_mut().insert(header::SET_COOKIE, cookie_val);
-        }
+    let mut resp = serve_asset(&state, "index.html", EMBEDDED_INDEX_HTML, "text/html; charset=utf-8").await;
+    if extract_cookie(&headers, CLIENT_COOKIE_NAME).is_some() {
+        return resp;
+    }
+    let cookie = format!("{}={}; Path=/; Max-Age=2592000; SameSite=Lax", CLIENT_COOKIE_NAME, generate_client_id());
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, value);
     }
     resp
 }
 
 async fn serve_style(State(state): State<Arc<AppState>>) -> Response {
-    let local_file = state.web_dir.join("style.css");
-    let content = if local_file.exists() {
-        tokio::fs::read_to_string(local_file).await.unwrap_or_else(|_| EMBEDDED_STYLE_CSS.to_string())
-    } else {
-        EMBEDDED_STYLE_CSS.to_string()
-    };
-
-    Response::builder()
-        .header(header::CONTENT_TYPE, "text/css")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(content)
-        .unwrap()
-        .into_response()
+    serve_asset(&state, "style.css", EMBEDDED_STYLE_CSS, "text/css").await
 }
 
 async fn serve_js(State(state): State<Arc<AppState>>) -> Response {
-    let local_file = state.web_dir.join("gamepad.js");
-    let content = if local_file.exists() {
-        tokio::fs::read_to_string(local_file).await.unwrap_or_else(|_| EMBEDDED_GAMEPAD_JS.to_string())
-    } else {
-        EMBEDDED_GAMEPAD_JS.to_string()
-    };
-
-    Response::builder()
-        .header(header::CONTENT_TYPE, "application/javascript")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(content)
-        .unwrap()
-        .into_response()
-}
-
-async fn status_handler(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
-    let layouts_guard = state.layouts.read().await;
-    let slots = state.slot_manager.lock().unwrap().summaries();
-    Json(StatusResponse {
-        status: "RUNNING",
-        virtual_gamepad_enabled: state.uinput_enabled,
-        active_clients: state.active_clients.load(Ordering::Relaxed),
-        total_reports_received: state.total_reports.load(Ordering::Relaxed),
-        active_layout: layouts_guard.active_layout_name().to_string(),
-        layout_count: layouts_guard.layouts.len(),
-        slots,
-    })
-}
-
-#[derive(Deserialize)]
-struct SyntheticButtonPayload {
-    button: String,
-    #[serde(default)]
-    pressed: bool,
-    #[serde(default)]
-    tap_ms: Option<u64>,
-}
-
-async fn synthetic_button_handler(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<SyntheticButtonPayload>,
-) -> StatusCode {
-    let mask = match payload.button.to_uppercase().as_str() {
-        "A" => buttons::A,
-        "B" => buttons::B,
-        "X" => buttons::X,
-        "Y" => buttons::Y,
-        "LB" => buttons::LB,
-        "RB" => buttons::RB,
-        "VIEW" | "SELECT" => buttons::VIEW,
-        "MENU" | "START" => buttons::MENU,
-        "GUIDE" | "HOME" => buttons::GUIDE,
-        "LSB" | "L3" => buttons::LSB,
-        "RSB" | "R3" => buttons::RSB,
-        "SHARE" => buttons::SHARE,
-        "UP" | "DPAD_UP" => buttons::DPAD_UP,
-        "DOWN" | "DPAD_DOWN" => buttons::DPAD_DOWN,
-        "LEFT" | "DPAD_LEFT" => buttons::DPAD_LEFT,
-        "RIGHT" | "DPAD_RIGHT" => buttons::DPAD_RIGHT,
-        _ => return StatusCode::BAD_REQUEST,
-    };
-
-    let vpad_opt = state.slot_manager.lock().unwrap().primary_or_create_synthetic_gamepad();
-    if let Some(vpad) = vpad_opt {
-        if let Some(ms) = payload.tap_ms {
-            let _ = vpad.send_report(&GamepadReport { buttons: mask, ..Default::default() });
-            tokio::time::sleep(tokio::time::Duration::from_millis(ms)).await;
-            let _ = vpad.send_report(&GamepadReport { buttons: 0, ..Default::default() });
-        } else {
-            let btns = if payload.pressed { mask } else { 0 };
-            let _ = vpad.send_report(&GamepadReport { buttons: btns, ..Default::default() });
-        }
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    }
+    serve_asset(&state, "gamepad.js", EMBEDDED_GAMEPAD_JS, "application/javascript").await
 }
 
 async fn ws_handler(
@@ -618,27 +450,17 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: Strin
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let mut layouts_rx = state.layouts_tx.subscribe();
 
-    // Inform the client of its assigned controller slot and cookie identity
-    if let Ok(slot_msg) = serde_json::to_string(&WsClientSlotMsg {
-        msg_type: "client_slot",
-        slot,
-        device_name: &device_name,
-        client_id: &client_id,
-        reclaimed,
-    }) {
-        let _ = ws_sender.send(Message::Text(slot_msg)).await;
-    }
-
-    // Push current saved layouts immediately on connect
-    {
-        let doc = state.layouts.read().await.clone();
-        if let Ok(init_msg) = serde_json::to_string(&WsLayoutsSyncMsg {
-            msg_type: "layouts_sync",
-            data: &doc,
-        }) {
-            let _ = ws_sender.send(Message::Text(init_msg)).await;
-        }
-    }
+    // Inform the client of its assigned controller slot and cookie identity, then push saved layouts
+    let slot_msg = serde_json::json!({
+        "type": "client_slot",
+        "slot": slot,
+        "deviceName": device_name,
+        "clientId": client_id,
+        "reclaimed": reclaimed,
+    });
+    let _ = ws_sender.send(Message::Text(slot_msg.to_string())).await;
+    let init_msg = layouts_sync_msg(&*state.layouts.read().await);
+    let _ = ws_sender.send(Message::Text(init_msg)).await;
 
     loop {
         tokio::select! {
@@ -650,14 +472,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: Strin
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let doc = state.layouts.read().await.clone();
-                        if let Ok(msg) = serde_json::to_string(&WsLayoutsSyncMsg {
-                            msg_type: "layouts_sync",
-                            data: &doc,
-                        }) {
-                            if ws_sender.send(Message::Text(msg)).await.is_err() {
-                                break;
-                            }
+                        let msg = layouts_sync_msg(&*state.layouts.read().await);
+                        if ws_sender.send(Message::Text(msg)).await.is_err() {
+                            break;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -675,69 +492,23 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: Strin
 
                 match msg {
                     Message::Text(text) => {
-                        if let Ok(ctrl) = serde_json::from_str::<WsControlMessage>(&text) {
-                            match ctrl.msg_type.as_str() {
-                                "update_layouts" => {
-                                    if let Some(doc) = ctrl.data {
-                                        update_and_broadcast_layouts(&state, doc).await;
-                                    }
-                                    continue;
-                                }
-                                "request_layouts" => {
-                                    let doc = state.layouts.read().await.clone();
-                                    if let Ok(sync_msg) = serde_json::to_string(&WsLayoutsSyncMsg {
-                                        msg_type: "layouts_sync",
-                                        data: &doc,
-                                    }) {
-                                        let _ = ws_sender.send(Message::Text(sync_msg)).await;
-                                    }
-                                    continue;
-                                }
-                                _ => {}
-                            }
+                        let Ok(ctrl) = serde_json::from_str::<WsControlMessage>(&text) else {
+                            continue;
+                        };
+                        if ctrl.msg_type == "update_layouts" && !ctrl.data.is_null() {
+                            update_and_broadcast_layouts(&state, ctrl.data).await;
+                            continue;
                         }
-
-                        if let Ok(report) = serde_json::from_str::<GamepadReport>(&text) {
-                            state.total_reports.fetch_add(1, Ordering::Relaxed);
-                            if let Some(ref vpad) = vpad_opt {
-                                if let Err(e) = vpad.send_report(&report) {
-                                    error!("Error dispatching report on slot P{} to uinput: {}", slot, e);
-                                }
-                            }
+                        if ctrl.msg_type == "request_layouts" {
+                            let msg = layouts_sync_msg(&*state.layouts.read().await);
+                            let _ = ws_sender.send(Message::Text(msg)).await;
                         }
                     }
-                    Message::Binary(bin) => {
-                        if bin.len() >= 16 {
-                            let lx = (bin[0] as u16 | ((bin[1] as u16) << 8)) as f32 / 32768.0 - 1.0;
-                            let ly = (bin[2] as u16 | ((bin[3] as u16) << 8)) as f32 / 32768.0 - 1.0;
-                            let rx = (bin[4] as u16 | ((bin[5] as u16) << 8)) as f32 / 32768.0 - 1.0;
-                            let ry = (bin[6] as u16 | ((bin[7] as u16) << 8)) as f32 / 32768.0 - 1.0;
-                            let lt = (bin[8] as u16 | ((bin[9] as u16) << 8)) as f32 / 1023.0;
-                            let rt = (bin[10] as u16 | ((bin[11] as u16) << 8)) as f32 / 1023.0;
-
-                            let mut btns = 0u32;
-                            let b13 = bin[13] as u32;
-                            if (b13 & (1 << 0)) != 0 { btns |= buttons::A; }
-                            if (b13 & (1 << 1)) != 0 { btns |= buttons::B; }
-                            if (b13 & (1 << 3)) != 0 { btns |= buttons::X; }
-                            if (b13 & (1 << 4)) != 0 { btns |= buttons::Y; }
-                            if (b13 & (1 << 6)) != 0 { btns |= buttons::LB; }
-                            if (b13 & (1 << 7)) != 0 { btns |= buttons::RB; }
-
-                            let b14 = bin[14] as u32;
-                            if (b14 & (1 << 2)) != 0 { btns |= buttons::VIEW; }
-                            if (b14 & (1 << 3)) != 0 { btns |= buttons::MENU; }
-                            if (b14 & (1 << 4)) != 0 { btns |= buttons::GUIDE; }
-                            if (b14 & (1 << 5)) != 0 { btns |= buttons::LSB; }
-                            if (b14 & (1 << 6)) != 0 { btns |= buttons::RSB; }
-
-                            let b15 = bin[15] as u32;
-                            if (b15 & (1 << 0)) != 0 { btns |= buttons::SHARE; }
-
-                            let report = GamepadReport { buttons: btns, lx, ly, rx, ry, lt, rt };
-                            state.total_reports.fetch_add(1, Ordering::Relaxed);
-                            if let Some(ref vpad) = vpad_opt {
-                                let _ = vpad.send_report(&report);
+                    Message::Binary(report) => {
+                        state.total_reports.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ref vpad) = vpad_opt {
+                            if let Err(e) = vpad.send_report(&report) {
+                                error!("Error dispatching report on slot P{} to uinput: {}", slot, e);
                             }
                         }
                     }
@@ -749,7 +520,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: Strin
     }
 
     if let Some(pad_to_reset) = state.slot_manager.lock().unwrap().release_connection(slot, conn_id) {
-        let _ = pad_to_reset.send_report(&GamepadReport::default());
+        let _ = pad_to_reset.send_report(&NEUTRAL_REPORT);
     }
 
     state.active_clients.fetch_sub(1, Ordering::SeqCst);
