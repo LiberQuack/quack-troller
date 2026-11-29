@@ -44,9 +44,11 @@ import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @Composable
 fun RenderGamepadWidget(
@@ -55,15 +57,16 @@ fun RenderGamepadWidget(
     height: Dp,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    activeState: AggregatedGamepadState = AggregatedGamepadState(),
     onContribution: (WidgetInputContribution) -> Unit
 ) {
     val side = minOf(width.value, height.value).dp
     when (config.type) {
-        WidgetType.SINGLE_BUTTON -> SingleButtonWidget(config, width, height, enabled, modifier, onContribution)
-        WidgetType.FOUR_BUTTON -> PadWidget(config, side, enabled, isDpad = false, modifier, onContribution)
-        WidgetType.DPAD -> PadWidget(config, side, enabled, isDpad = true, modifier, onContribution)
-        WidgetType.ANALOG_STICK -> AnalogStickWidget(config, side, enabled, modifier, onContribution)
-        WidgetType.SHOULDER_GROUP -> ShoulderGroupWidget(config, width, height, enabled, modifier, onContribution)
+        WidgetType.SINGLE_BUTTON -> SingleButtonWidget(config, width, height, enabled, modifier, activeState, onContribution)
+        WidgetType.FOUR_BUTTON -> PadWidget(config, side, enabled, isDpad = false, modifier, activeState, onContribution)
+        WidgetType.DPAD -> PadWidget(config, side, enabled, isDpad = true, modifier, activeState, onContribution)
+        WidgetType.ANALOG_STICK -> AnalogStickWidget(config, side, enabled, modifier, activeState, onContribution)
+        WidgetType.SHOULDER_GROUP -> ShoulderGroupWidget(config, width, height, enabled, modifier, activeState, onContribution)
     }
 }
 
@@ -74,6 +77,7 @@ fun SingleButtonWidget(
     height: Dp,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    activeState: AggregatedGamepadState = AggregatedGamepadState(),
     onContribution: (WidgetInputContribution) -> Unit
 ) {
     var isPressed by remember(config.id) { mutableStateOf(false) }
@@ -85,6 +89,7 @@ fun SingleButtonWidget(
         }
     }
 
+    val active = isPressed || activeState.isPressed(config.input)
     val shape = when (config.shape) {
         ButtonShape.CIRCLE -> CircleShape
         ButtonShape.SQUARE -> RoundedCornerShape(14.dp)
@@ -97,8 +102,8 @@ fun SingleButtonWidget(
         modifier = modifier
             .size(width, height)
             .clip(shape)
-            .background(if (isPressed) accent else Color(0xFF282836))
-            .border(2.dp, if (isPressed) accent else Color(0xFF42445A), shape)
+            .background(if (active) accent else Color(0xFF282836))
+            .border(2.dp, if (active) accent else Color(0xFF42445A), shape)
             .then(
                 if (enabled) {
                     Modifier.pointerInput(config.id, config.input) {
@@ -120,7 +125,7 @@ fun SingleButtonWidget(
     ) {
         Text(
             text = config.effectiveLabel(),
-            color = if (isPressed) Color.White else accent.copy(alpha = 0.92f),
+            color = if (active) Color.White else accent.copy(alpha = 0.92f),
             fontSize = fontSizeSp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
@@ -160,10 +165,10 @@ private fun addDpadSlot(list: MutableList<PadSlot>, slot: PadSlot): Boolean {
     return true
 }
 
-private fun hit8WaySlots(slots: FourSlotConfig, center: Offset, pt: Offset, sizePx: Float): List<PadSlot> {
+private fun hit8WaySlots(slots: FourSlotConfig, center: Offset, pt: Offset, deadzonePx: Float): List<PadSlot> {
     val dx = pt.x - center.x
     val dy = pt.y - center.y
-    if (hypot(dx, dy) < sizePx * 0.08f) return emptyList()
+    if (hypot(dx, dy) < deadzonePx) return emptyList()
     val deg = (atan2(dy, dx) * 180f / PI.toFloat())
     val candidates = when {
         deg in -112.5f..-67.5f -> listOf(PadSlot.TOP)
@@ -199,6 +204,7 @@ fun PadWidget(
     enabled: Boolean,
     isDpad: Boolean,
     modifier: Modifier = Modifier,
+    activeState: AggregatedGamepadState = AggregatedGamepadState(),
     onContribution: (WidgetInputContribution) -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -212,7 +218,10 @@ fun PadWidget(
     val relativeTrail = remember(config.id) { mutableStateListOf<Offset>() }
     var clearHighlightJob by remember { mutableStateOf<Job?>(null) }
 
-    LaunchedEffect(enabled, config.mode, config.slots) {
+    val isGlide = config.mode == TouchInputMode.GLIDE
+    val isEightWay = isDpad && config.eightWay
+
+    LaunchedEffect(enabled, config.mode, isEightWay, config.slots) {
         if (!enabled) {
             isTouching = false
             activeSlots.clear()
@@ -226,7 +235,7 @@ fun PadWidget(
     }
 
     val animatedCenter by animateOffsetAsState(
-        targetValue = if (config.mode == TouchInputMode.GLIDE && isTouching) crossCenter else defaultCenter,
+        targetValue = if (isGlide && isTouching) crossCenter else defaultCenter,
         animationSpec = tween(if (isTouching) 0 else 250),
         label = "PadCenter"
     )
@@ -234,8 +243,8 @@ fun PadWidget(
 
     val gestureModifier = if (!enabled) {
         Modifier
-    } else if (config.mode == TouchInputMode.GLIDE) {
-        Modifier.pointerInput(config.id, config.slots, sizePx, isDpad) {
+    } else if (isGlide) {
+        Modifier.pointerInput(config.id, config.slots, sizePx, isDpad, isEightWay) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val origin = down.position
@@ -252,15 +261,26 @@ fun PadWidget(
                     val ptr = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                     if (!ptr.pressed) break
                     relativeTrail.add(ptr.position - origin)
-                    val slot = resolveNearestSlot(config.slots, origin, ptr.position, 5f)
-                    val added = if (slot != null) {
-                        if (isDpad) addDpadSlot(combo, slot)
-                        else if (!combo.contains(slot)) combo.add(slot) else false
-                    } else false
-                    if (added) {
-                        activeSlots.clear()
-                        activeSlots.addAll(combo)
-                        dispatchSlots(combo)
+                    if (isEightWay) {
+                        val next = hit8WaySlots(config.slots, origin, ptr.position, 5f)
+                        if (next != activeSlots.toList()) {
+                            combo.clear()
+                            combo.addAll(next)
+                            activeSlots.clear()
+                            activeSlots.addAll(next)
+                            dispatchSlots(next)
+                        }
+                    } else {
+                        val slot = resolveNearestSlot(config.slots, origin, ptr.position, 5f)
+                        val added = if (slot != null) {
+                            if (isDpad) addDpadSlot(combo, slot)
+                            else if (!combo.contains(slot)) combo.add(slot) else false
+                        } else false
+                        if (added) {
+                            activeSlots.clear()
+                            activeSlots.addAll(combo)
+                            dispatchSlots(combo)
+                        }
                     }
                 }
 
@@ -291,20 +311,19 @@ fun PadWidget(
             }
         }
     } else {
-        // TAP mode: renders identical grouped pad, handles multi-touch direct presses
-        Modifier.pointerInput(config.id, config.slots, sizePx, isDpad) {
+        // TAP mode: direct fixed-zone presses; 8-way tracks continuous position across 8 equal sectors
+        Modifier.pointerInput(config.id, config.slots, sizePx, isDpad, isEightWay) {
             awaitPointerEventScope {
                 val ptrSlots = mutableMapOf<PointerId, List<PadSlot>>()
                 while (true) {
                     val event = awaitPointerEvent()
                     for (c in event.changes) {
-                        if (!c.pressed) ptrSlots.remove(c.id)
-                        else if (!ptrSlots.containsKey(c.id)) {
-                            ptrSlots[c.id] = if (isDpad) {
-                                hit8WaySlots(config.slots, defaultCenter, c.position, sizePx)
-                            } else {
-                                listOfNotNull(resolveNearestSlot(config.slots, defaultCenter, c.position, 2f))
-                            }
+                        if (!c.pressed) {
+                            ptrSlots.remove(c.id)
+                        } else if (isEightWay) {
+                            ptrSlots[c.id] = hit8WaySlots(config.slots, defaultCenter, c.position, sizePx * 0.08f)
+                        } else if (!ptrSlots.containsKey(c.id)) {
+                            ptrSlots[c.id] = listOfNotNull(resolveNearestSlot(config.slots, defaultCenter, c.position, 2f))
                         }
                     }
                     isTouching = ptrSlots.isNotEmpty()
@@ -338,35 +357,90 @@ fun PadWidget(
             val canvasW = this.size.width
             val canvasH = this.size.height
 
+            fun isSlotActive(slot: PadSlot): Boolean {
+                val input = config.slots.get(slot) ?: return false
+                return activeSlots.contains(slot) || activeState.isPressed(input)
+            }
+
+            val topOn = isSlotActive(PadSlot.TOP)
+            val rightOn = isSlotActive(PadSlot.RIGHT)
+            val bottomOn = isSlotActive(PadSlot.BOTTOM)
+            val leftOn = isSlotActive(PadSlot.LEFT)
+
+            fun isCardinalHighlighted(slot: PadSlot): Boolean = when {
+                !isEightWay -> isSlotActive(slot)
+                slot == PadSlot.TOP -> topOn && !leftOn && !rightOn
+                slot == PadSlot.RIGHT -> rightOn && !topOn && !bottomOn
+                slot == PadSlot.BOTTOM -> bottomOn && !leftOn && !rightOn
+                else -> leftOn && !topOn && !bottomOn
+            }
+
             clipRect {
                 val l = max(canvasW, canvasH) * 2f
-                for (slot in PadSlot.entries) {
-                    val input = config.slots.get(slot) ?: continue
-                    val isActive = activeSlots.contains(slot)
-                    if (!isDpad && !isActive) continue
-                    val base = if (isDpad) {
-                        if (slot == PadSlot.TOP || slot == PadSlot.BOTTOM) Color(0xFFEEEEEE) else Color(0xFFA0A0A0)
-                    } else Color(input.defaultColorHex)
-                    val alpha = if (isActive) (if (isDpad) 0.50f else 0.48f) else 0.12f
-                    val path = Path().apply {
-                        moveTo(center.x, center.y)
-                        when (slot) {
-                            PadSlot.TOP -> { lineTo(center.x - l, center.y - l); lineTo(center.x + l, center.y - l) }
-                            PadSlot.BOTTOM -> { lineTo(center.x - l, center.y + l); lineTo(center.x + l, center.y + l) }
-                            PadSlot.LEFT -> { lineTo(center.x - l, center.y - l); lineTo(center.x - l, center.y + l) }
-                            PadSlot.RIGHT -> { lineTo(center.x + l, center.y - l); lineTo(center.x + l, center.y + l) }
+                val dash = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f)
+                if (isEightWay) {
+                    data class Sector(val startDeg: Float, val endDeg: Float, val active: Boolean, val diagonal: Boolean, val visible: Boolean)
+                    val sectors = listOf(
+                        Sector(-112.5f, -67.5f, topOn && !leftOn && !rightOn, false, config.slots.get(PadSlot.TOP) != null),
+                        Sector(-67.5f, -22.5f, topOn && rightOn, true, config.slots.get(PadSlot.TOP) != null && config.slots.get(PadSlot.RIGHT) != null),
+                        Sector(-22.5f, 22.5f, rightOn && !topOn && !bottomOn, false, config.slots.get(PadSlot.RIGHT) != null),
+                        Sector(22.5f, 67.5f, rightOn && bottomOn, true, config.slots.get(PadSlot.RIGHT) != null && config.slots.get(PadSlot.BOTTOM) != null),
+                        Sector(67.5f, 112.5f, bottomOn && !leftOn && !rightOn, false, config.slots.get(PadSlot.BOTTOM) != null),
+                        Sector(112.5f, 157.5f, bottomOn && leftOn, true, config.slots.get(PadSlot.BOTTOM) != null && config.slots.get(PadSlot.LEFT) != null),
+                        Sector(157.5f, 202.5f, leftOn && !topOn && !bottomOn, false, config.slots.get(PadSlot.LEFT) != null),
+                        Sector(-157.5f, -112.5f, leftOn && topOn, true, config.slots.get(PadSlot.LEFT) != null && config.slots.get(PadSlot.TOP) != null)
+                    )
+                    for (s in sectors) {
+                        if (!s.visible) continue
+                        val a1 = s.startDeg * PI.toFloat() / 180f
+                        val a2 = s.endDeg * PI.toFloat() / 180f
+                        val path = Path().apply {
+                            moveTo(center.x, center.y)
+                            lineTo(center.x + cos(a1) * l, center.y + sin(a1) * l)
+                            lineTo(center.x + cos(a2) * l, center.y + sin(a2) * l)
+                            close()
                         }
-                        close()
+                        val base = if (s.diagonal) Color(0xFFB0BEC5) else Color(0xFFEEEEEE)
+                        val alpha = if (s.active) 0.48f else if (s.diagonal) 0.06f else 0.12f
+                        drawPath(path, base.copy(alpha = alpha))
                     }
-                    drawPath(path, base.copy(alpha = alpha))
+                    val d = hypot(canvasW, canvasH)
+                    for (deg in listOf(22.5f, 67.5f, 112.5f, 157.5f)) {
+                        val rad = deg * PI.toFloat() / 180f
+                        val dx = cos(rad) * d
+                        val dy = sin(rad) * d
+                        drawLine(crossColor, Offset(center.x - dx, center.y - dy), Offset(center.x + dx, center.y + dy), 2.dp.toPx(), pathEffect = dash)
+                    }
+                } else {
+                    for (slot in PadSlot.entries) {
+                        val input = config.slots.get(slot) ?: continue
+                        val isActive = isSlotActive(slot)
+                        if (!isDpad && !isActive) continue
+                        val base = if (isDpad) {
+                            if (slot == PadSlot.TOP || slot == PadSlot.BOTTOM) Color(0xFFEEEEEE) else Color(0xFFA0A0A0)
+                        } else Color(input.defaultColorHex)
+                        val alpha = if (isActive) (if (isDpad) 0.50f else 0.48f) else 0.12f
+                        val path = Path().apply {
+                            moveTo(center.x, center.y)
+                            when (slot) {
+                                PadSlot.TOP -> { lineTo(center.x - l, center.y - l); lineTo(center.x + l, center.y - l) }
+                                PadSlot.BOTTOM -> { lineTo(center.x - l, center.y + l); lineTo(center.x + l, center.y + l) }
+                                PadSlot.LEFT -> { lineTo(center.x - l, center.y - l); lineTo(center.x - l, center.y + l) }
+                                PadSlot.RIGHT -> { lineTo(center.x + l, center.y - l); lineTo(center.x + l, center.y + l) }
+                            }
+                            close()
+                        }
+                        drawPath(path, base.copy(alpha = alpha))
+                    }
+
+                    val d = hypot(canvasW, canvasH) * 1.5f * 0.70710678f
+                    drawLine(crossColor, Offset(center.x - d, center.y - d), Offset(center.x + d, center.y + d), 2.dp.toPx(), pathEffect = dash)
+                    drawLine(crossColor, Offset(center.x - d, center.y + d), Offset(center.x + d, center.y - d), 2.dp.toPx(), pathEffect = dash)
                 }
 
-                val d = hypot(canvasW, canvasH) * 1.5f * 0.70710678f
-                val dash = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f)
-                drawLine(crossColor, Offset(center.x - d, center.y - d), Offset(center.x + d, center.y + d), 2.dp.toPx(), pathEffect = dash)
-                drawLine(crossColor, Offset(center.x - d, center.y + d), Offset(center.x + d, center.y - d), 2.dp.toPx(), pathEffect = dash)
-
-                drawGlowTrail(center, relativeTrail, if (isDpad) Color(0xFFB0BEC5) else Color(0xFF64B5F6))
+                if (isGlide) {
+                    drawGlowTrail(center, relativeTrail, if (isDpad) Color(0xFFB0BEC5) else Color(0xFF64B5F6))
+                }
             }
 
             drawCircle(
@@ -384,7 +458,7 @@ fun PadWidget(
                     PadSlot.LEFT -> Offset(center.x - r, center.y)
                     PadSlot.RIGHT -> Offset(center.x + r, center.y)
                 }
-                val isActive = activeSlots.contains(slot)
+                val isActive = isCardinalHighlighted(slot)
                 val baseColor = if (isDpad) {
                     if (slot == PadSlot.TOP || slot == PadSlot.BOTTOM) Color(0xFFEEEEEE) else Color(0xFFA0A0A0)
                 } else Color(input.defaultColorHex)
@@ -402,6 +476,42 @@ fun PadWidget(
                 )
                 drawText(tl, topLeft = Offset(pos.x - tl.size.width / 2f, pos.y - tl.size.height / 2f))
             }
+
+            if (isEightWay) {
+                val triH = (12.5f * scale).dp.toPx()
+                val triHalfW = (4.5f * scale).dp.toPx()
+                val diagPairs = listOf(
+                    Triple(-45f, PadSlot.TOP, PadSlot.RIGHT),
+                    Triple(45f, PadSlot.RIGHT, PadSlot.BOTTOM),
+                    Triple(135f, PadSlot.BOTTOM, PadSlot.LEFT),
+                    Triple(-135f, PadSlot.LEFT, PadSlot.TOP)
+                )
+                for ((deg, s1, s2) in diagPairs) {
+                    if (config.slots.get(s1) == null || config.slots.get(s2) == null) continue
+                    val rad = deg * PI.toFloat() / 180f
+                    val cosA = cos(rad)
+                    val sinA = sin(rad)
+                    val pt = Offset(center.x + cosA * r, center.y + sinA * r)
+                    val on = isSlotActive(s1) && isSlotActive(s2)
+                    val diagColor = Color(0xFFEEEEEE)
+                    if (on) {
+                        drawCircle(diagColor.copy(alpha = 0.35f), (22f * scale).dp.toPx(), pt)
+                        drawCircle(diagColor, (22f * scale).dp.toPx(), pt, style = Stroke(2.5.dp.toPx()))
+                    }
+                    val fwd = Offset(cosA, sinA)
+                    val perp = Offset(-sinA, cosA)
+                    val arrow = Path().apply {
+                        val tip = pt + fwd * (triH * 0.52f)
+                        val b1 = pt - fwd * (triH * 0.42f) + perp * triHalfW
+                        val b2 = pt - fwd * (triH * 0.42f) - perp * triHalfW
+                        moveTo(tip.x, tip.y)
+                        lineTo(b1.x, b1.y)
+                        lineTo(b2.x, b2.y)
+                        close()
+                    }
+                    drawPath(arrow, if (on) Color.White else Color(0xFF7E8197))
+                }
+            }
         }
     }
 }
@@ -412,26 +522,35 @@ fun AnalogStickWidget(
     size: Dp,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    activeState: AggregatedGamepadState = AggregatedGamepadState(),
     onContribution: (WidgetInputContribution) -> Unit
 ) {
     var stickOffset by remember(config.id) { mutableStateOf(Offset.Zero) }
+    var stickTouched by remember(config.id) { mutableStateOf(false) }
     var doubleTapPressed by remember(config.id) { mutableStateOf(false) }
 
-    fun emit(offset: Offset, dtPressed: Boolean) {
+    fun emit(offset: Offset, touched: Boolean, dtPressed: Boolean) {
         val dt = WidgetInputContribution.fromSingleInput(config.doubleTapAction, dtPressed)
         onContribution(
-            if (config.stickSide == StickSide.LEFT) dt.copy(lx = offset.x, ly = offset.y)
-            else dt.copy(rx = offset.x, ry = offset.y)
+            if (config.stickSide == StickSide.LEFT) {
+                dt.copy(lx = offset.x, ly = offset.y, touched = touched)
+            } else {
+                dt.copy(rx = offset.x, ry = offset.y, touched = touched)
+            }
         )
     }
 
     LaunchedEffect(enabled) {
         if (!enabled) {
             stickOffset = Offset.Zero
+            stickTouched = false
             doubleTapPressed = false
             onContribution(WidgetInputContribution())
         }
     }
+
+    val extX = if (config.stickSide == StickSide.LEFT) activeState.lx else activeState.rx
+    val extY = if (config.stickSide == StickSide.LEFT) activeState.ly else activeState.ry
 
     Thumbstick(
         label = config.effectiveLabel(),
@@ -440,14 +559,23 @@ fun AnalogStickWidget(
         enabled = enabled,
         doubleTapLabel = config.doubleTapAction?.shortLabel,
         enableSingleTapClick = false,
+        externalX = extX,
+        externalY = extY,
+        externalDoubleTapPressed = activeState.isPressed(config.doubleTapAction),
+        onTouchChange = { touched ->
+            stickTouched = touched
+            if (!touched) {
+                emit(stickOffset, false, doubleTapPressed)
+            }
+        },
         onValueChange = { nx, ny ->
             stickOffset = Offset(nx, ny)
-            emit(stickOffset, doubleTapPressed)
+            emit(stickOffset, stickTouched, doubleTapPressed)
         },
         onDoubleTapActionChange = if (config.doubleTapAction != null) {
             { pressed ->
                 doubleTapPressed = pressed
-                emit(stickOffset, pressed)
+                emit(stickOffset, stickTouched, pressed)
             }
         } else null
     )
@@ -460,6 +588,7 @@ fun ShoulderGroupWidget(
     height: Dp,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    activeState: AggregatedGamepadState = AggregatedGamepadState(),
     onContribution: (WidgetInputContribution) -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -578,19 +707,21 @@ fun ShoulderGroupWidget(
             val canvasH = this.size.height
             val splitX = if (isGlide) animX else canvasW / 2f
             val center = Offset(splitX, animY)
-            val leftActive = if (isLeftSide) triggerFloat > 0f else bumperActive
-            val rightActive = if (isLeftSide) bumperActive else triggerFloat > 0f
+            val effectiveBumper = bumperActive || activeState.isPressed(bumperInput)
+            val effectiveTrigger = maxOf(triggerFloat, if (isLeftSide) activeState.lt else activeState.rt)
+            val leftActive = if (isLeftSide) effectiveTrigger > 0f else effectiveBumper
+            val rightActive = if (isLeftSide) effectiveBumper else effectiveTrigger > 0f
 
             clipRect {
                 if (isGlide) {
                     drawRect(Color(0xFFEEEEEE).copy(alpha = if (leftActive) (if (isLeftSide) 0.14f else 0.50f) else 0.08f), Offset.Zero, Size(splitX, canvasH))
                     drawRect(Color(0xFFA0A0A0).copy(alpha = if (rightActive) (if (!isLeftSide) 0.14f else 0.50f) else 0.05f), Offset(splitX, 0f), Size(canvasW - splitX, canvasH))
-                    if (triggerFloat > 0f) {
+                    if (effectiveTrigger > 0f) {
                         val trigW = if (isLeftSide) splitX else (canvasW - splitX)
                         val trigL = if (isLeftSide) 0f else splitX
-                        val fillW = trigW * triggerFloat
+                        val fillW = trigW * effectiveTrigger
                         val fillX = if (isLeftSide) (splitX - fillW) else splitX
-                        drawRect(Color(0xFFFF9800).copy(alpha = 0.25f + 0.40f * triggerFloat), Offset(fillX.coerceAtLeast(trigL), 0f), Size(fillW.coerceAtMost(trigW), canvasH))
+                        drawRect(Color(0xFFFF9800).copy(alpha = 0.25f + 0.40f * effectiveTrigger), Offset(fillX.coerceAtLeast(trigL), 0f), Size(fillW.coerceAtMost(trigW), canvasH))
                     }
                     drawLine(
                         if (isTouching) Color(0xFF6C728A) else Color(0xFF383A48),
@@ -606,7 +737,7 @@ fun ShoulderGroupWidget(
                 }
 
                 val trigText = when {
-                    isGlide && triggerFloat > 0f -> "${if (isLeftSide) "LT" else "RT"} ${(triggerFloat * 100f).roundToInt()}%"
+                    isGlide && effectiveTrigger > 0f -> "${if (isLeftSide) "LT" else "RT"} ${(effectiveTrigger * 100f).roundToInt()}%"
                     isGlide -> if (isLeftSide) "◀ LT" else "RT ▶"
                     else -> if (isLeftSide) "LT" else "RT"
                 }

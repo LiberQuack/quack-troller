@@ -17,15 +17,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -92,6 +89,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             var hasPermissions by remember { mutableStateOf(checkPermissions()) }
             var appMode by rememberSaveable { mutableStateOf(AppMode.BLUETOOTH) }
+            var isEditMode by rememberSaveable { mutableStateOf(false) }
 
             val permissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
@@ -119,7 +117,9 @@ class MainActivity : ComponentActivity() {
                                 bleServer = bleServer,
                                 context = this@MainActivity,
                                 currentMode = appMode,
-                                onModeChange = { appMode = it }
+                                onModeChange = { appMode = it },
+                                isEditMode = isEditMode,
+                                onEditModeChange = { isEditMode = it }
                             )
                         } else {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -143,7 +143,11 @@ class MainActivity : ComponentActivity() {
                             context = this@MainActivity,
                             currentMode = appMode,
                             onModeChange = { appMode = it },
-                            onRequestShizuku = { requestShizukuPermission() }
+                            onRequestShizuku = { requestShizukuPermission() },
+                            onEnterEditMode = {
+                                isEditMode = true
+                                appMode = AppMode.BLUETOOTH
+                            }
                         )
                     }
                 }
@@ -205,7 +209,9 @@ fun GamepadScreen(
     bleServer: BleGamepadServer,
     context: Context,
     currentMode: AppMode,
-    onModeChange: (AppMode) -> Unit
+    onModeChange: (AppMode) -> Unit,
+    isEditMode: Boolean,
+    onEditModeChange: (Boolean) -> Unit
 ) {
     val bleState by bleServer.bleState.collectAsState()
     val lastConnectedName by bleServer.lastConnectedName.collectAsState()
@@ -215,10 +221,12 @@ fun GamepadScreen(
     val activeLayout = layoutsDoc.activeLayout()
 
     var showLayoutManager by remember { mutableStateOf(false) }
-    var isEditMode by remember { mutableStateOf(false) }
+
+    val pressHaptics = remember { PressHaptics(context) }
+    LaunchedEffect(layoutsDoc.hapticScale) { pressHaptics.scale = layoutsDoc.hapticScale }
 
     val aggregator = remember {
-        GamepadInputAggregator(onPress = PressHaptics(context)::tick) { state -> bleServer.sendReport(state.toReport()) }
+        GamepadInputAggregator(onPress = pressHaptics::tick) { state -> bleServer.sendReport(state.toReport()) }
     }
     DisposableEffect(Unit) { onDispose { aggregator.clearAll() } }
 
@@ -280,7 +288,7 @@ fun GamepadScreen(
         LayoutManagerDialog(
             repository = layoutRepo,
             onDismiss = { showLayoutManager = false },
-            onEnterEditMode = { isEditMode = true }
+            onEnterEditMode = { onEditModeChange(true) }
         )
     }
 
@@ -380,26 +388,6 @@ fun GamepadScreen(
                             )
                             Text("▾", color = Color(0xFF81D4FA), fontSize = 11.sp)
                         }
-                    }
-
-                    IconButton(
-                        onClick = { isEditMode = !isEditMode },
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isEditMode) Color(0xFF00E5FF) else Color(0xFF242535))
-                            .border(
-                                1.dp,
-                                if (isEditMode) Color(0xFF00E5FF) else Color(0xFF3E4058),
-                                RoundedCornerShape(10.dp)
-                            )
-                    ) {
-                        Icon(
-                            Icons.Default.Edit,
-                            contentDescription = "Edit Layout",
-                            tint = if (isEditMode) Color.Black else Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
                     }
                 }
 
@@ -524,7 +512,7 @@ fun GamepadScreen(
                 isEditMode = isEditMode,
                 aggregator = aggregator,
                 repository = layoutRepo,
-                onExitEditMode = { isEditMode = false },
+                onExitEditMode = { onEditModeChange(false) },
                 onOpenLayoutManager = { showLayoutManager = true },
                 modifier = Modifier
                     .fillMaxWidth()

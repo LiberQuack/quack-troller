@@ -1,6 +1,9 @@
 package com.example.btgamepad.layout
 
 import com.example.btgamepad.GamepadState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 data class WidgetInputContribution(
     val buttonsMask: Int = 0,
@@ -9,7 +12,9 @@ data class WidgetInputContribution(
     val rx: Float = 0f,
     val ry: Float = 0f,
     val lt: Float = 0f,
-    val rt: Float = 0f
+    val rt: Float = 0f,
+    // A finger is on the widget even if it sends nothing yet (stick inside its deadzone)
+    val touched: Boolean = false
 ) {
     companion object {
         fun fromInputs(inputs: Collection<GamepadInput>): WidgetInputContribution {
@@ -44,6 +49,13 @@ data class AggregatedGamepadState(
     val lt: Float = 0f,
     val rt: Float = 0f
 ) {
+    fun isPressed(input: GamepadInput?): Boolean = when {
+        input == null -> false
+        input.isLeftTrigger -> lt > 0f
+        input.isRightTrigger -> rt > 0f
+        else -> (buttons and input.buttonMask) != 0
+    }
+
     fun toReport(): ByteArray = GamepadState.fromInputs(buttons, lx, ly, rx, ry, lt, rt).buildReport()
 }
 
@@ -56,15 +68,33 @@ class GamepadInputAggregator(
     private val onStateChanged: (AggregatedGamepadState) -> Unit
 ) {
     private val contributions = linkedMapOf<String, WidgetInputContribution>()
-    private var lastDispatched: AggregatedGamepadState = AggregatedGamepadState()
+    // What the widgets highlight, so presses from keys, gyro or shake show up too
+    private val _state = MutableStateFlow(AggregatedGamepadState())
+    val state: StateFlow<AggregatedGamepadState> = _state.asStateFlow()
 
     fun updateWidget(widgetId: String, contribution: WidgetInputContribution) {
+        val previous = contributions[widgetId] ?: WidgetInputContribution()
         if (contribution == WidgetInputContribution()) {
             contributions.remove(widgetId)
         } else {
             contributions[widgetId] = contribution
         }
+        if (isNewPress(previous, contribution)) {
+            onPress()
+        }
         recomputeAndDispatch()
+    }
+
+    // Haptic tick whenever the widget's highlight changes to something pressed: a touch starts, its pressed
+    // buttons change (8-way diagonal -> straight counts), or a trigger leaves rest. Releasing never ticks.
+    private fun isNewPress(previous: WidgetInputContribution, next: WidgetInputContribution): Boolean {
+        if (next.touched && !previous.touched) {
+            return true
+        }
+        if (next.buttonsMask != 0 && next.buttonsMask != previous.buttonsMask) {
+            return true
+        }
+        return (next.lt > 0f && previous.lt == 0f) || (next.rt > 0f && previous.rt == 0f)
     }
 
     fun removeWidget(widgetId: String) {
@@ -106,16 +136,10 @@ class GamepadInputAggregator(
             lt = lt.coerceIn(0f, 1f),
             rt = rt.coerceIn(0f, 1f)
         )
-        if (next == lastDispatched) {
+        if (next == _state.value) {
             return
         }
-        // A button that wasn't held before, or a trigger leaving rest, is a new press worth a haptic tick
-        val newButtons = next.buttons and lastDispatched.buttons.inv()
-        val triggerPulled = (next.lt > 0f && lastDispatched.lt == 0f) || (next.rt > 0f && lastDispatched.rt == 0f)
-        lastDispatched = next
-        if (newButtons != 0 || triggerPulled) {
-            onPress()
-        }
+        _state.value = next
         onStateChanged(next)
     }
 }

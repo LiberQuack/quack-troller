@@ -52,6 +52,7 @@ fun GamepadLayoutCanvas(
     var showResetConfirm by remember { mutableStateOf(false) }
     var showBindings by remember { mutableStateOf(false) }
     var draftWidgets by remember(layout.id, layout.widgets) { mutableStateOf(layout.widgets) }
+    val activeState by aggregator.state.collectAsState()
 
     LaunchedEffect(layout.id, isEditMode) { aggregator.clearAll() }
 
@@ -100,7 +101,7 @@ fun GamepadLayoutCanvas(
                         .offset { IntOffset((widget.x * availX).roundToInt(), (widget.y * availY).roundToInt()) }
                         .zIndex(if (isSelected) 5f else 1f)
                 ) {
-                    RenderGamepadWidget(widget, wDp, hDp, enabled = !isEditMode) {
+                    RenderGamepadWidget(widget, wDp, hDp, enabled = !isEditMode, activeState = activeState) {
                         aggregator.updateWidget(widget.id, it)
                     }
 
@@ -317,7 +318,7 @@ internal fun ModalShell(
 @Composable
 private fun ModeOptionCards(selected: TouchInputMode, subtitle: (TouchInputMode) -> String, onSelect: (TouchInputMode) -> Unit) {
     Text("Interaction Mode", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         TouchInputMode.entries.forEach { mode ->
             val on = selected == mode
             Surface(
@@ -385,6 +386,28 @@ fun WidgetConfigDialog(
 
             WidgetType.FOUR_BUTTON, WidgetType.DPAD -> {
                 ModeOptionCards(draft.mode, { it.description }) { draft = draft.copy(mode = it) }
+                if (draft.type == WidgetType.DPAD) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (draft.eightWay) Color(0xFF1F3354) else Color(0xFF2B2C3C))
+                            .border(1.dp, if (draft.eightWay) Color(0xFF82B1FF) else Color(0xFF45455D), RoundedCornerShape(10.dp))
+                            .clickable { draft = draft.copy(eightWay = !draft.eightWay) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("8 Directions", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text("8 equal zones; diagonals press 2 inputs", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+                        }
+                        Switch(
+                            checked = draft.eightWay,
+                            onCheckedChange = { draft = draft.copy(eightWay = it) }
+                        )
+                    }
+                }
                 Text(
                     if (draft.type == WidgetType.FOUR_BUTTON) "Assign 1 to 4 Buttons" else "Directional Slots (Max 2 Neighbor Inputs)",
                     color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold
@@ -431,10 +454,9 @@ fun WidgetConfigDialog(
                         FilterChip(selected = draft.shoulderSide == s, onClick = { draft = draft.copy(shoulderSide = s) }, label = { Text(s.displayName, fontSize = 11.sp) })
                     }
                 }
-                ModeOptionCards(
-                    draft.mode,
-                    { if (it == TouchInputMode.GLIDE) "Slide inward for bumper, outward for analog 0–100% trigger" else "Tap half directly (digital 0/1)" }
-                ) { draft = draft.copy(mode = it) }
+                ModeOptionCards(draft.mode, { if (it == TouchInputMode.GLIDE) "Slide inward for bumper, outward for analog 0–100% trigger" else "Tap half directly (digital 0/1)" }) {
+                    draft = draft.copy(mode = it)
+                }
             }
         }
 
@@ -521,6 +543,34 @@ fun InputPickerDialog(
     }
 }
 
+fun formatHapticScale(scale: Float): String {
+    if (scale <= 0.05f) return "Off"
+    val rounded = (scale * 2f).roundToInt() / 2f
+    val label = if (rounded % 1f == 0f) "${rounded.toInt()}x" else "${rounded}x"
+    return "$label (${(rounded * 10f).roundToInt()} ms)"
+}
+
+@Composable
+fun HapticScaleSlider(scale: Float, onChange: (Float) -> Unit, modifier: Modifier = Modifier) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Input Vibration", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text(formatHapticScale(scale), color = Color.White, fontSize = 11.sp)
+        }
+        Slider(
+            value = scale.coerceIn(0f, LayoutsDocument.MAX_HAPTIC_SCALE),
+            onValueChange = onChange,
+            valueRange = 0f..LayoutsDocument.MAX_HAPTIC_SCALE,
+            steps = 15,
+            modifier = Modifier.height(28.dp)
+        )
+    }
+}
+
 @Composable
 fun LayoutManagerDialog(
     repository: LayoutRepository,
@@ -577,6 +627,11 @@ fun LayoutManagerDialog(
                 }
             }
         }
+        HapticScaleSlider(
+            scale = doc.hapticScale,
+            onChange = { repository.setHapticScale(it) },
+            modifier = Modifier.padding(top = 4.dp)
+        )
     }
 
     if (showNew) {

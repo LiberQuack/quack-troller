@@ -49,8 +49,9 @@ import kotlinx.browser.document
 import kotlinx.coroutines.MainScope
 import org.jetbrains.compose.resources.ExperimentalResourceApi
 import org.jetbrains.compose.resources.preloadFont
+import kotlin.math.roundToInt
 
-private fun hapticTick(): Unit = js("{ if (navigator.vibrate) { navigator.vibrate(10); } }")
+private fun vibrateMs(ms: Int): Unit = js("{ if (navigator.vibrate) { navigator.vibrate(ms); } }")
 
 private fun toggleFullscreen(): Unit =
     js("{ if (document.fullscreenElement) { document.exitFullscreen(); } else { document.documentElement.requestFullscreen(); } }")
@@ -64,7 +65,12 @@ fun main() {
         override fun load(): String? = null
         override fun save(json: String) = link.sendLayouts(json)
     })
-    val aggregator = GamepadInputAggregator(onPress = ::hapticTick) { state -> link.sendReport(state.toReport()) }
+    val aggregator = GamepadInputAggregator(onPress = {
+        val scale = repository.document.value.hapticScale
+        if (scale > 0f) {
+            vibrateMs((10f * scale).roundToInt().coerceAtLeast(1))
+        }
+    }) { state -> link.sendReport(state.toReport()) }
     val engine = InputBindingsEngine(aggregator, MainScope())
     val motionUnavailable = webMotionUnavailableReason()
     if (motionUnavailable == null) {
@@ -112,8 +118,10 @@ private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInput
     LaunchedEffect(doc.activeLayout().bindings) { engine?.bindings = doc.activeLayout().bindings }
     val status by link.status
     val slot by link.slotLabel
+    val latency by link.latency
     var isEditMode by remember { mutableStateOf(false) }
     var showLayouts by remember { mutableStateOf(false) }
+    var showLatencyHelp by remember { mutableStateOf(false) }
 
     if (showLayouts) {
         LayoutManagerDialog(
@@ -135,10 +143,18 @@ private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInput
                 LinkStatus.DISCONNECTED -> Color(0xFF757588) to "Disconnected"
             }
             Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
-            Text(statusText, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Text(statusText, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            if (status == LinkStatus.CONNECTED) {
+                LatencyChip(latency) { showLatencyHelp = true }
+            }
+            Box(Modifier.weight(1f))
             HeaderButton("Layout: ${doc.activeLayout().name}") { showLayouts = true }
-            HeaderButton("✎ Edit", highlighted = isEditMode) { isEditMode = !isEditMode }
             HeaderButton("Fullscreen") { toggleFullscreen() }
+        }
+
+        if (showLatencyHelp) {
+            LatencyHelp(latency) { showLatencyHelp = false }
+            return@Column
         }
 
         GamepadLayoutCanvas(
@@ -150,6 +166,67 @@ private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInput
             onOpenLayoutManager = { showLayouts = true },
             modifier = Modifier.fillMaxWidth().weight(1f)
         )
+    }
+}
+
+private fun latencyColor(ms: Double?): Color {
+    if (ms == null) {
+        return Color(0xFF757588)
+    }
+    if (ms < 30) {
+        return Color(0xFF00E676)
+    }
+    if (ms < 60) {
+        return Color(0xFFFFD54F)
+    }
+    return Color(0xFFFF5252)
+}
+
+@Composable
+private fun LatencyChip(latency: Latency, onClick: () -> Unit) {
+    val color = latencyColor(latency.ms)
+    val ms = latency.ms?.let { "${it.roundToInt()} ms" } ?: "– ms"
+    Box(
+        modifier = Modifier
+            .height(24.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .border(1.dp, color, RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text("$ms · ${latency.transport}", color = color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+// Players can't see the desktop app, so the page itself explains what the number means and what helps
+@Composable
+private fun LatencyHelp(latency: Latency, onClose: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text("Input delay", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "Round trip between this phone and the PC. Under 30 ms feels instant, 30-60 ms is playable, above 60 ms you'll notice lag.",
+            color = Color.White, fontSize = 13.sp
+        )
+        Text("If it's high:", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        for (tip in listOf(
+            "Move closer to the PC (or the router, on a home network).",
+            "Bluetooth headsets or controllers on the PC slow down its 2.4 GHz hotspot: ask the host to disconnect them.",
+            "If the PC runs a hotspot while it stays on 5 GHz Wi-Fi, lag is high: the desktop app can switch it to a 2.4 GHz network.",
+            "Pause big downloads or video on this phone while playing."
+        )) {
+            Text("• $tip", color = Color(0xFFCCCCDD), fontSize = 13.sp)
+        }
+        if (latency.transport != "WebRTC") {
+            Text(
+                "This browser is using the slower WebSocket link (no WebRTC). Chrome on Android gets the fast link.",
+                color = Color(0xFFFFD54F), fontSize = 13.sp
+            )
+        }
+        HeaderButton("Close", onClick = onClose)
     }
 }
 

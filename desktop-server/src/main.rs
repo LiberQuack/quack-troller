@@ -1,18 +1,20 @@
 mod gui;
+mod hotspot;
 mod layouts;
 mod network;
 mod qr;
+mod rtc;
+mod server;
+mod terminal;
 mod uinput;
 
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        ConnectInfo, Query, State,
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
-    Router,
 };
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
@@ -20,16 +22,14 @@ use layouts::{default_layouts_path, load_layouts, save_layouts};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 use uinput::{VirtualGamepad, NEUTRAL_REPORT};
-use tokio::sync::{broadcast, RwLock};
-use tower_http::compression::CompressionLayer;
-use tower_http::services::ServeDir;
+use tokio::sync::{broadcast, watch, RwLock};
 
 
 const CLIENT_COOKIE_NAME: &str = "qt_client_id";
@@ -85,6 +85,9 @@ pub struct ControllerSlot {
     pub active_conn_id: Option<u64>,
     pub last_active_ms: u64,
     pub gamepad: Option<Arc<VirtualGamepad>>,
+    /// Round trip the player's browser measured, and over which transport
+    pub latency_ms: Option<f32>,
+    pub transport: String,
 }
 
 pub struct SlotManager {
@@ -158,6 +161,8 @@ impl SlotManager {
             active_conn_id: Some(conn_id),
             last_active_ms: now,
             gamepad: gamepad.clone(),
+            latency_ms: None,
+            transport: String::new(),
         });
 
         (slot_num, conn_id, device_name, gamepad, false)
@@ -170,6 +175,8 @@ impl SlotManager {
         }
         entry.connected = false;
         entry.active_conn_id = None;
+        entry.latency_ms = None;
+        entry.transport.clear();
         entry.last_active_ms = now_ms();
         entry.gamepad.clone()
     }
@@ -232,6 +239,8 @@ pub struct AppState {
     pub layouts: RwLock<Value>,
     pub layouts_path: PathBuf,
     pub layouts_tx: broadcast::Sender<String>,
+    /// Whether the web server is on; player sockets close when it turns off
+    pub serving: watch::Sender<bool>,
 }
 
 #[derive(Deserialize)]
@@ -255,6 +264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    rtc::install_crypto();
 
     let network_selection = network::select_network_adapter(
         cli.ip.as_deref(),
@@ -314,61 +324,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         layouts: RwLock::new(initial_layouts),
         layouts_path,
         layouts_tx,
+        serving: watch::channel(false).0,
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
-    let server_state = Arc::clone(&state);
-    let host = cli.host.clone();
-    let port = cli.port;
-
-    rt.spawn(async move {
-        let app = Router::new()
-            .route("/", get(serve_index))
-            .route("/index.html", get(serve_index))
-            .route("/ws", get(ws_handler))
-            .fallback_service(ServeDir::new(&server_state.web_dir))
-            .layer(CompressionLayer::new())
-            .with_state(server_state);
-
-        let bind_addr: SocketAddr = format!("{}:{}", host, port)
-            .parse()
-            .expect("Invalid bind address");
-
-        let listener = tokio::net::TcpListener::bind(bind_addr)
-            .await
-            .expect("Failed to bind TCP listener");
-
-        info!("Web server listening on http://{}:{}", host, port);
-        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
-            error!("Server error: {}", e);
-        }
-    });
+    let server = Arc::new(server::ServerControl::new(rt.handle().clone(), Arc::clone(&state), cli.host.clone(), cli.port));
+    if let Err(e) = server.start() {
+        error!("{e}");
+    }
+    let hotspot = hotspot::HotspotCtl::new();
 
     if show_gui {
         info!("Display detected. Opening desktop QR code app window...");
-        let gui_state = Arc::clone(&state);
-        let primary_adapter = network_selection.primary.clone();
-        let all_adapters = network_selection.all_candidates.clone();
-
-        if let Err(e) = gui::run_desktop_gui(gui_state, cli.port, primary_adapter, all_adapters) {
+        let gui = gui::run_desktop_gui(
+            Arc::clone(&state),
+            Arc::clone(&server),
+            hotspot.clone(),
+            network_selection.primary.clone(),
+            network_selection.all_candidates.clone(),
+        );
+        if let Err(e) = gui {
             warn!("GUI error: {}. Falling back to terminal mode.", e);
+            terminal::run(Arc::clone(&state), Arc::clone(&server), hotspot.clone(), network_selection.primary.clone());
         }
-    } else {
-        if !has_display {
-            info!("No display detected (WAYLAND_DISPLAY and DISPLAY unset). Running in terminal mode.");
-        } else {
-            info!("Running in terminal-only mode (--terminal-only specified).");
-        }
-        rt.block_on(async {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("Failed to listen for Ctrl+C");
-            info!("Received shutdown signal. Exiting...");
-        });
     }
+    if !show_gui {
+        terminal::run(Arc::clone(&state), Arc::clone(&server), hotspot.clone(), network_selection.primary.clone());
+    }
+    // Restore the laptop's Wi-Fi before exiting
+    hotspot.stop_and_wait();
+    server.stop();
 
     Ok(())
 }
@@ -383,7 +371,7 @@ async fn update_and_broadcast_layouts(state: &AppState, doc: Value) {
 }
 
 // The index sets the cookie that keeps a phone on the same controller slot across reconnects
-async fn serve_index(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
+pub async fn serve_index(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
     let Ok(body) = tokio::fs::read_to_string(state.web_dir.join("index.html")).await else {
         let msg = format!("Web client not found in {}. Build it with: ./gradlew :controller:syncWebClient", state.web_dir.display());
         return (StatusCode::SERVICE_UNAVAILABLE, msg).into_response();
@@ -403,20 +391,35 @@ async fn serve_index(headers: HeaderMap, State(state): State<Arc<AppState>>) -> 
     resp
 }
 
-async fn ws_handler(
+pub async fn ws_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
+    ConnectInfo(conn): ConnectInfo<ConnInfo>,
 ) -> impl IntoResponse {
     let client_id = extract_cookie(&headers, CLIENT_COOKIE_NAME)
         .or_else(|| query.get("clientId").filter(|id| is_valid_client_id(id)).cloned())
         .unwrap_or_else(generate_client_id);
+    let local_ip = conn.local.map(|a| a.ip());
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, client_id))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, client_id, local_ip))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: String) {
+/// The local address a browser's TCP connection reached: the one interface its WebRTC probes can also reach
+/// (a hostname like joy.home.arpa only resolves on the hotspot's DNS, not here)
+#[derive(Clone)]
+pub struct ConnInfo {
+    local: Option<std::net::SocketAddr>,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_>> for ConnInfo {
+    fn connect_info(target: axum::serve::IncomingStream<'_>) -> Self {
+        ConnInfo { local: target.local_addr().ok() }
+    }
+}
+
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: String, local_ip: Option<IpAddr>) {
     let (slot, conn_id, device_name, vpad_opt, reclaimed) = state
         .slot_manager
         .lock()
@@ -434,6 +437,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: Strin
     );
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
+    let mut rtc_peer: Option<rtc::RtcPeer> = None;
+    let mut serving = state.serving.subscribe();
     let mut layouts_rx = state.layouts_tx.subscribe();
 
     // Inform the client of its assigned controller slot and cookie identity, then push saved layouts
@@ -450,6 +455,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: Strin
 
     loop {
         tokio::select! {
+            _ = serving.changed() => {
+                if !*serving.borrow() {
+                    break;
+                }
+            }
             sync_res = layouts_rx.recv() => {
                 match sync_res {
                     Ok(msg) => {
@@ -488,6 +498,42 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: Strin
                         if ctrl.msg_type == "request_layouts" {
                             let msg = layouts_sync_msg(&*state.layouts.read().await);
                             let _ = ws_sender.send(Message::Text(msg)).await;
+                            continue;
+                        }
+                        if ctrl.msg_type == "ping" {
+                            let pong = serde_json::json!({ "type": "pong", "data": ctrl.data });
+                            let _ = ws_sender.send(Message::Text(pong.to_string())).await;
+                            continue;
+                        }
+                        if ctrl.msg_type == "latency" {
+                            let ms = ctrl.data["ms"].as_f64().map(|v| v as f32);
+                            let transport = ctrl.data["transport"].as_str().unwrap_or("").to_string();
+                            if let Some(entry) = state.slot_manager.lock().unwrap().slots.iter_mut().find(|s| s.slot == slot) {
+                                entry.latency_ms = ms;
+                                entry.transport = transport;
+                            }
+                            continue;
+                        }
+                        if ctrl.msg_type == "rtc_offer" {
+                            let Some(ip) = local_ip else { continue };
+                            // A new offer (page reload, renegotiation) replaces the old link
+                            rtc_peer = None;
+                            let pad = vpad_opt.clone();
+                            let report_state = Arc::clone(&state);
+                            let on_report = move |report: &[u8]| {
+                                report_state.total_reports.fetch_add(1, Ordering::Relaxed);
+                                if let Some(ref pad) = pad {
+                                    let _ = pad.send_report(report);
+                                }
+                            };
+                            match rtc::answer(ctrl.data, ip, on_report) {
+                                Ok((answer, peer)) => {
+                                    rtc_peer = Some(peer);
+                                    let msg = serde_json::json!({ "type": "rtc_answer", "data": answer });
+                                    let _ = ws_sender.send(Message::Text(msg.to_string())).await;
+                                }
+                                Err(e) => warn!("WebRTC offer from slot P{} rejected: {}", slot, e),
+                            }
                         }
                     }
                     Message::Binary(report) => {
@@ -505,6 +551,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: Strin
         }
     }
 
+    // Stop the WebRTC thread first so no report arrives after the pad is reset
+    drop(rtc_peer);
     if let Some(pad_to_reset) = state.slot_manager.lock().unwrap().release_connection(slot, conn_id) {
         let _ = pad_to_reset.send_report(&NEUTRAL_REPORT);
     }

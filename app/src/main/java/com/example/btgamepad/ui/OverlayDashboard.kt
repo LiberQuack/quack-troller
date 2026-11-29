@@ -108,7 +108,8 @@ fun OverlayDashboard(
     context: Context,
     currentMode: AppMode,
     onModeChange: (AppMode) -> Unit,
-    onRequestShizuku: () -> Unit
+    onRequestShizuku: () -> Unit,
+    onEnterEditMode: () -> Unit = { onModeChange(AppMode.BLUETOOTH) }
 ) {
     val prefs = remember {
         context.getSharedPreferences(GamepadOverlayService.PREFS_NAME, Context.MODE_PRIVATE)
@@ -158,7 +159,7 @@ fun OverlayDashboard(
         LayoutManagerDialog(
             repository = layoutRepo,
             onDismiss = { showLayoutManager = false },
-            onEnterEditMode = { onModeChange(AppMode.BLUETOOTH) }
+            onEnterEditMode = onEnterEditMode
         )
     }
 

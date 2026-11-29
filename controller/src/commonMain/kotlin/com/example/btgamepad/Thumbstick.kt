@@ -38,6 +38,10 @@ fun Thumbstick(
     enabled: Boolean = true,
     doubleTapLabel: String? = null,
     enableSingleTapClick: Boolean = false,
+    externalX: Float = 0f,
+    externalY: Float = 0f,
+    externalDoubleTapPressed: Boolean = false,
+    onTouchChange: (Boolean) -> Unit = {},
     onValueChange: (Float, Float) -> Unit,
     onL3Change: (Boolean) -> Unit = {},
     onDoubleTapActionChange: ((Boolean) -> Unit)? = null
@@ -53,6 +57,7 @@ fun Thumbstick(
     val deadzonePx = maxRadius * deadzonePercent
 
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var isTouching by remember { mutableStateOf(false) }
     var isClicked by remember { mutableStateOf(false) }
     var isDoubleTapHeld by remember { mutableStateOf(false) }
     var lastQuickTapUpTime by remember { mutableLongStateOf(0L) }
@@ -64,6 +69,8 @@ fun Thumbstick(
     // Reset state if disabled (e.g. entering edit mode)
     LaunchedEffect(enabled) {
         if (!enabled) {
+            isTouching = false
+            onTouchChange(false)
             offset = Offset.Zero
             isDoubleTapHeld = false
             isClicked = false
@@ -73,14 +80,27 @@ fun Thumbstick(
         }
     }
 
+    val extMag = hypot(externalX, externalY)
+    val extOffset = if (extMag > 0.001f) {
+        val clamped = extMag.coerceAtMost(1f)
+        Offset((externalX / extMag) * clamped * maxRadius, (externalY / extMag) * clamped * maxRadius)
+    } else Offset.Zero
+    val displayOffset = if (isTouching) offset else extOffset
+    val effectiveDoubleTap = isDoubleTapHeld || externalDoubleTapPressed
+    val isStickActive = isTouching || extMag > 0.001f
+
     Box(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
             .background(Color(0xFF22222E))
             .border(
-                width = if (isDoubleTapHeld) 3.dp else 3.dp,
-                color = if (isDoubleTapHeld) Color(0xFFFFB300) else Color(0xFF333344),
+                width = 3.dp,
+                color = when {
+                    effectiveDoubleTap -> Color(0xFFFFB300)
+                    isStickActive -> Color(0xFF5C6BC0)
+                    else -> Color(0xFF333344)
+                },
                 shape = CircleShape
             )
             .then(
@@ -88,8 +108,12 @@ fun Thumbstick(
                     Modifier.pointerInput(sizePx, hasDoubleTap, enableSingleTapClick) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            val downPos = down.position
+                            val dragThreshold = maxOf(10f, viewConfiguration.touchSlop)
                             val touchDownTime = nowMs()
                             var hasDragged = false
+                            isTouching = true
+                            onTouchChange(true)
 
                             val isSecondTap = hasDoubleTap && (touchDownTime - lastQuickTapUpTime in 1..320L)
                             if (isSecondTap) {
@@ -100,11 +124,11 @@ fun Thumbstick(
                             }
 
                             fun updateThumbPosition(currentPos: Offset) {
-                                val delta = currentPos - defaultCenter
-                                val distance = hypot(delta.x, delta.y)
-                                if (distance > 10f) {
+                                if (hypot(currentPos.x - downPos.x, currentPos.y - downPos.y) > dragThreshold) {
                                     hasDragged = true
                                 }
+                                val delta = currentPos - defaultCenter
+                                val distance = hypot(delta.x, delta.y)
 
                                 val clampedDist = distance.coerceAtMost(maxRadius)
                                 offset = if (distance > 0f) {
@@ -122,14 +146,19 @@ fun Thumbstick(
                                 }
                             }
 
-                            updateThumbPosition(down.position)
+                            try {
+                                updateThumbPosition(down.position)
 
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!pointer.pressed) break
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!pointer.pressed) break
 
-                                updateThumbPosition(pointer.position)
+                                    updateThumbPosition(pointer.position)
+                                }
+                            } finally {
+                                isTouching = false
+                                onTouchChange(false)
                             }
 
                             val duration = nowMs() - touchDownTime
@@ -173,7 +202,7 @@ fun Thumbstick(
         if (!doubleTapLabel.isNullOrBlank()) {
             Text(
                 text = "2×$doubleTapLabel",
-                color = if (isDoubleTapHeld) Color(0xFFFFD54F) else Color(0xFF70758E),
+                color = if (effectiveDoubleTap) Color(0xFFFFD54F) else Color(0xFF70758E),
                 fontSize = (10f * (size.value / 204f)).coerceIn(8f, 12f).sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
@@ -184,20 +213,22 @@ fun Thumbstick(
 
         Box(
             modifier = Modifier
-                .offset { IntOffset(offset.x.roundToInt(), offset.y.roundToInt()) }
+                .offset { IntOffset(displayOffset.x.roundToInt(), displayOffset.y.roundToInt()) }
                 .size(nubSize)
                 .clip(CircleShape)
                 .background(
                     when {
-                        isDoubleTapHeld -> Color(0xFFEF6C00)
+                        effectiveDoubleTap -> Color(0xFFEF6C00)
                         isClicked -> Color(0xFF1E88E5)
+                        isStickActive -> Color(0xFF5C6BC0)
                         else -> Color(0xFF3949AB)
                     }
                 )
                 .border(
                     width = 3.dp,
                     color = when {
-                        isDoubleTapHeld -> Color(0xFFFFD54F)
+                        effectiveDoubleTap -> Color(0xFFFFD54F)
+                        isStickActive -> Color(0xFF9FA8DA)
                         else -> Color(0xFF5C6BC0)
                     },
                     shape = CircleShape

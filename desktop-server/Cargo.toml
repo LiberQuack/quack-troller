@@ -20,3 +20,4 @@ evdev = "0.13.2"
 qrcode = "0.14.1"
 eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.37.0"
+str0m = "0.26"

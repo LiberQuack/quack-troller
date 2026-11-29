@@ -32,6 +32,13 @@ class LayoutRepository(private val store: LayoutStore) {
 
     fun activeLayout(): GamepadLayout = _document.value.activeLayout()
 
+    fun setHapticScale(scale: Float) {
+        val clamped = scale.coerceIn(0f, LayoutsDocument.MAX_HAPTIC_SCALE)
+        val current = _document.value
+        if (current.hapticScale == clamped) return
+        saveDocumentInternal(current.copy(hapticScale = clamped))
+    }
+
     fun selectLayout(layoutId: String) {
         val current = _document.value
         if (current.layouts.none { it.id == layoutId }) return

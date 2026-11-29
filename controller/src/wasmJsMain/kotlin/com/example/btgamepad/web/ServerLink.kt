@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
 import org.khronos.webgl.Int8Array
 import org.khronos.webgl.set
@@ -13,12 +14,29 @@ import org.w3c.dom.WebSocket
 
 enum class LinkStatus { CONNECTING, CONNECTED, DISCONNECTED }
 
-// WebSocket to the desktop server: binary 16-byte reports out, layouts JSON both ways
+/** Round trip to the desktop and the transport carrying the inputs ("WebRTC" or "WebSocket") */
+data class Latency(val ms: Double?, val transport: String)
+
+private const val HEARTBEAT_MS = 20
+private const val LATENCY_REPORT_MS = 1000
+
+// WebSocket to the desktop server for layouts and signaling; inputs go over a WebRTC data channel
+// when it opens, the WebSocket otherwise
 class ServerLink(private val onLayouts: (JsonObject) -> Unit) {
     val status = mutableStateOf(LinkStatus.CONNECTING)
     val slotLabel = mutableStateOf("")
+    val latency = mutableStateOf(Latency(null, "WebSocket"))
     private var socket: WebSocket? = null
-    private var lastReport: ByteArray? = null
+    private var lastReport: Int8Array? = null
+    private var wsRttMs: Double? = null
+    private val rtc = RtcLink { offer -> sendText("""{"type":"rtc_offer","data":$offer}""") }
+
+    init {
+        // Full state at 50 Hz: a lost packet is replaced 20 ms later, and steady traffic keeps the
+        // phone's Wi-Fi from dozing into power save (which adds ~100 ms wake-ups)
+        window.setInterval({ lastReport?.let { rtc.send(it) }; null }, HEARTBEAT_MS)
+        window.setInterval({ reportLatency(); null }, LATENCY_REPORT_MS)
+    }
 
     fun connect() {
         status.value = LinkStatus.CONNECTING
@@ -26,24 +44,33 @@ class ServerLink(private val onLayouts: (JsonObject) -> Unit) {
         val ws = WebSocket("$proto//${window.location.host}/ws")
         ws.onopen = {
             status.value = LinkStatus.CONNECTED
-            lastReport?.let(::sendReport)
+            rtc.start()
+            lastReport?.let(::sendBytes)
         }
         ws.onmessage = { event -> handleMessage(event.data.toString()) }
         ws.onclose = {
             status.value = LinkStatus.DISCONNECTED
+            rtc.close()
             window.setTimeout({ connect(); null }, 1500)
         }
         socket = ws
     }
 
     fun sendReport(report: ByteArray) {
-        lastReport = report
+        val bytes = Int8Array(report.size)
+        report.forEachIndexed { i, b -> bytes[i] = b }
+        lastReport = bytes
+        sendBytes(bytes)
+    }
+
+    private fun sendBytes(bytes: Int8Array) {
+        if (rtc.send(bytes)) {
+            return
+        }
         val ws = socket ?: return
         if (ws.readyState != WebSocket.OPEN) {
             return
         }
-        val bytes = Int8Array(report.size)
-        report.forEachIndexed { i, b -> bytes[i] = b }
         ws.send(bytes)
     }
 
@@ -64,11 +91,46 @@ class ServerLink(private val onLayouts: (JsonObject) -> Unit) {
         ws.send(text)
     }
 
+    // Shows the player their own lag and tells the desktop, which lists every player's
+    private fun reportLatency() {
+        if (status.value != LinkStatus.CONNECTED) {
+            return
+        }
+        val rtcRtt = rtc.rttMs()
+        var current = Latency(wsRttMs, "WebSocket")
+        if (rtc.isOpen()) {
+            current = Latency(rtcRtt.takeIf { it >= 0 }, "WebRTC")
+        }
+        if (!rtc.isOpen()) {
+            sendText(buildJsonObject { put("type", "ping"); put("data", now()) }.toString())
+        }
+        latency.value = current
+        val ms = current.ms ?: return
+        sendText(buildJsonObject {
+            put("type", "latency")
+            put("data", buildJsonObject { put("ms", ms); put("transport", current.transport) })
+        }.toString())
+    }
+
     private fun handleMessage(text: String) {
         val msg = runCatching { Json.parseToJsonElement(text) }.getOrNull() as? JsonObject ?: return
         val type = (msg["type"] as? JsonPrimitive)?.content
         if (type == "layouts_sync") {
             (msg["data"] as? JsonObject)?.let(onLayouts)
+            return
+        }
+        if (type == "rtc_answer") {
+            msg["data"]?.let { rtc.onAnswer(it.toString()) }
+            return
+        }
+        if (type == "pong") {
+            val sent = (msg["data"] as? JsonPrimitive)?.doubleOrNull ?: return
+            val sample = now() - sent
+            val previous = wsRttMs
+            wsRttMs = sample
+            if (previous != null) {
+                wsRttMs = previous * 0.8 + sample * 0.2
+            }
             return
         }
         if (type == "client_slot") {
@@ -77,3 +139,5 @@ class ServerLink(private val onLayouts: (JsonObject) -> Unit) {
         }
     }
 }
+
+private fun now(): Double = js("performance.now()")

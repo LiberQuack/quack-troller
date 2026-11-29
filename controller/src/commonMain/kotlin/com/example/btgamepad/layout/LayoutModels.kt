@@ -7,6 +7,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.longOrNull
@@ -15,6 +16,7 @@ import kotlinx.serialization.json.put
 // Lenient readers: saved layouts may come from older versions or the other client
 internal fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 internal fun JsonObject.float(key: String, default: Float): Float = (this[key] as? JsonPrimitive)?.floatOrNull ?: default
+internal fun JsonObject.bool(key: String, default: Boolean = false): Boolean = (this[key] as? JsonPrimitive)?.booleanOrNull ?: default
 internal fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
 internal fun JsonObject.objects(key: String): List<JsonObject> = (this[key] as? JsonArray)?.filterIsInstance<JsonObject>() ?: emptyList()
 
@@ -146,7 +148,8 @@ data class WidgetConfig(
     val slots: FourSlotConfig = FourSlotConfig(GamepadInput.Y, GamepadInput.B, GamepadInput.A, GamepadInput.X),
     val stickSide: StickSide = StickSide.LEFT,
     val doubleTapAction: GamepadInput? = null,
-    val shoulderSide: ShoulderSideConfig = ShoulderSideConfig.LEFT
+    val shoulderSide: ShoulderSideConfig = ShoulderSideConfig.LEFT,
+    val eightWay: Boolean = false
 ) {
     fun keepsSquareAspect(): Boolean = when (type) {
         WidgetType.SINGLE_BUTTON -> shape != ButtonShape.RECTANGLE
@@ -184,6 +187,7 @@ data class WidgetConfig(
         put("stickSide", stickSide.id)
         put("doubleTapAction", doubleTapAction?.id)
         put("shoulderSide", shoulderSide.id)
+        put("eightWay", eightWay)
     }
 
     companion object {
@@ -193,6 +197,8 @@ data class WidgetConfig(
             if (type == WidgetType.SINGLE_BUTTON) {
                 defaultMode = "tap"
             }
+            val rawMode = obj.str("mode") ?: defaultMode
+            val legacy8Way = rawMode.lowercase() in setOf("8way", "eight_way", "8-way")
             return WidgetConfig(
                 id = obj.str("id") ?: randomId(8),
                 type = type,
@@ -201,13 +207,14 @@ data class WidgetConfig(
                 widthRatio = obj.float("widthRatio", 0.2f),
                 heightRatio = obj.float("heightRatio", 0.2f),
                 shape = ButtonShape.fromId(obj.str("shape")),
-                mode = TouchInputMode.fromId(obj.str("mode") ?: defaultMode),
+                mode = TouchInputMode.fromId(rawMode),
                 label = obj.str("label") ?: "",
                 input = GamepadInput.fromId(obj.str("input")),
                 slots = FourSlotConfig.fromJson(obj.obj("slots")),
                 stickSide = StickSide.fromId(obj.str("stickSide")),
                 doubleTapAction = GamepadInput.fromId(obj.str("doubleTapAction")),
-                shoulderSide = ShoulderSideConfig.fromId(obj.str("shoulderSide"))
+                shoulderSide = ShoulderSideConfig.fromId(obj.str("shoulderSide")),
+                eightWay = obj.bool("eightWay", legacy8Way)
             ).clamped()
         }
     }
@@ -239,19 +246,23 @@ data class LayoutsDocument(
     val version: Int = 1,
     val activeLayoutId: String = DEFAULT_LAYOUT_ID,
     val updatedAt: Long = nowMs(),
-    val layouts: List<GamepadLayout> = listOf(DefaultLayouts.createDefaultLayout())
+    val layouts: List<GamepadLayout> = listOf(DefaultLayouts.createDefaultLayout()),
+    val hapticScale: Float = DEFAULT_HAPTIC_SCALE
 ) {
     fun activeLayout(): GamepadLayout = layouts.firstOrNull { it.id == activeLayoutId } ?: layouts.first()
 
     fun toJson(): JsonObject = buildJsonObject {
         put("version", version); put("activeLayoutId", activeLayoutId); put("updatedAt", updatedAt)
         put("layouts", JsonArray(layouts.map { it.toJson() }))
+        put("hapticScale", hapticScale)
     }
 
     fun toJsonString(): String = toJson().toString()
 
     companion object {
         const val DEFAULT_LAYOUT_ID = "default"
+        const val DEFAULT_HAPTIC_SCALE = 4f
+        const val MAX_HAPTIC_SCALE = 8f
 
         fun fromJson(obj: JsonObject): LayoutsDocument {
             val layouts = obj.objects("layouts").map(GamepadLayout::fromJson).ifEmpty { listOf(DefaultLayouts.createDefaultLayout()) }
@@ -261,7 +272,8 @@ data class LayoutsDocument(
                 version = (obj["version"] as? JsonPrimitive)?.longOrNull?.toInt() ?: 1,
                 activeLayoutId = activeId,
                 updatedAt = (obj["updatedAt"] as? JsonPrimitive)?.longOrNull ?: nowMs(),
-                layouts = layouts
+                layouts = layouts,
+                hapticScale = obj.float("hapticScale", DEFAULT_HAPTIC_SCALE).coerceIn(0f, MAX_HAPTIC_SCALE)
             )
         }
 

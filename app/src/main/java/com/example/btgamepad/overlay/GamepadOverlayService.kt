@@ -55,6 +55,7 @@ import com.example.btgamepad.R
 import com.example.btgamepad.PressHaptics
 import com.example.btgamepad.layout.*
 import com.example.btgamepad.service.GamepadUserService
+import com.example.btgamepad.ui.HapticScaleSlider
 import com.example.btgamepad.widgets.RenderGamepadWidget
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,8 +90,9 @@ class GamepadOverlayService : Service() {
     private val overlayOpacity = mutableStateOf(0.70f)
     private val isShizukuConnected = mutableStateOf(false)
 
+    private val pressHaptics by lazy { PressHaptics(this) }
     private val aggregator by lazy {
-        GamepadInputAggregator(onPress = PressHaptics(this)::tick) { state -> sendReport(state.toReport()) }
+        GamepadInputAggregator(onPress = pressHaptics::tick) { state -> sendReport(state.toReport()) }
     }
     private val engine by lazy { InputBindingsEngine(aggregator, serviceScope) }
     private val motion by lazy { AndroidMotionSource(this, engine::onMotion) }
@@ -176,6 +178,7 @@ class GamepadOverlayService : Service() {
 
         serviceScope.launch {
             layoutRepository.document.collect { doc ->
+                pressHaptics.scale = doc.hapticScale
                 applyBindings(doc.activeLayout().bindings)
                 if (isLocalDragCommit) {
                     isLocalDragCommit = false
@@ -492,6 +495,7 @@ class GamepadOverlayService : Service() {
                 val editMode by isEditMode
                 val opacity by overlayOpacity
                 val cfg by configState
+                val activeState by aggregator.state.collectAsState()
                 val (screenW, screenH) = getScreenSize()
                 val (wPx, hPx) = computeWidgetBoxPx(cfg, screenW, screenH)
                 val wDp = pxToDp(wPx)
@@ -515,6 +519,7 @@ class GamepadOverlayService : Service() {
                         width = wDp,
                         height = hDp,
                         enabled = !editMode,
+                        activeState = activeState,
                         onContribution = { contribution ->
                             aggregator.updateWidget(cfg.id, contribution)
                         }
@@ -601,6 +606,7 @@ class GamepadOverlayService : Service() {
                     isEditMode = editMode,
                     shizukuConnected = shizukuReady,
                     opacity = opacity,
+                    hapticScale = doc.hapticScale,
                     activeLayoutId = activeLayout.id,
                     activeLayoutName = activeLayout.name,
                     layouts = doc.layouts,
@@ -612,6 +618,9 @@ class GamepadOverlayService : Service() {
                     onOpacityChange = { newOp ->
                         overlayOpacity.value = newOp
                         prefs.edit().putFloat(KEY_OPACITY, newOp).apply()
+                    },
+                    onHapticScaleChange = { scale ->
+                        layoutRepository.setHapticScale(scale)
                     },
                     onResetPositions = {
                         aggregator.clearAll()
@@ -747,12 +756,14 @@ fun FloatingDuckAnchor(
     isEditMode: Boolean,
     shizukuConnected: Boolean,
     opacity: Float,
+    hapticScale: Float,
     activeLayoutId: String,
     activeLayoutName: String,
     layouts: List<GamepadLayout>,
     onSelectLayout: (String) -> Unit,
     onToggleEditMode: () -> Unit,
     onOpacityChange: (Float) -> Unit,
+    onHapticScaleChange: (Float) -> Unit,
     onResetPositions: () -> Unit,
     onCloseOverlay: () -> Unit,
     onOpenApp: () -> Unit,
@@ -898,6 +909,11 @@ fun FloatingDuckAnchor(
                             modifier = Modifier.height(28.dp)
                         )
                     }
+
+                    HapticScaleSlider(
+                        scale = hapticScale,
+                        onChange = onHapticScaleChange
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

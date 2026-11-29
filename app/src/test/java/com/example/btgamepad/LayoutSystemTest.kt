@@ -22,6 +22,7 @@ class LayoutSystemTest {
 
         assertEquals(WidgetType.DPAD, byId["w_dpad"]?.type)
         assertEquals(GamepadInput.DPAD_UP, byId["w_dpad"]?.slots?.top)
+        assertFalse(byId["w_dpad"]!!.eightWay)
 
         assertEquals(WidgetType.ANALOG_STICK, byId["w_ls"]?.type)
         assertEquals(GamepadInput.L3, byId["w_ls"]?.doubleTapAction)
@@ -84,6 +85,104 @@ class LayoutSystemTest {
     }
 
     @Test
+    fun eightWayDpadSettingIsIsolatedFromTapAndGlideAndPersists() {
+        val tap8 = DefaultLayouts.createTemplateWidget(WidgetType.DPAD).copy(
+            id = "d_tap8",
+            mode = TouchInputMode.TAP,
+            eightWay = true
+        )
+        val glide8 = DefaultLayouts.createTemplateWidget(WidgetType.DPAD).copy(
+            id = "d_glide8",
+            mode = TouchInputMode.GLIDE,
+            eightWay = true
+        )
+        val tap4 = DefaultLayouts.createTemplateWidget(WidgetType.DPAD).copy(
+            id = "d_tap4",
+            mode = TouchInputMode.TAP,
+            eightWay = false
+        )
+        val layout = GamepadLayout(id = "l8", name = "8Way Layout", widgets = listOf(tap8, glide8, tap4))
+        val doc = LayoutsDocument(activeLayoutId = "l8", layouts = listOf(layout))
+
+        val parsed = LayoutsDocument.fromJsonString(doc.toJsonString())!!.activeLayout().widgets.associateBy { it.id }
+        assertEquals(TouchInputMode.TAP, parsed["d_tap8"]?.mode)
+        assertTrue(parsed["d_tap8"]!!.eightWay)
+        assertEquals(TouchInputMode.GLIDE, parsed["d_glide8"]?.mode)
+        assertTrue(parsed["d_glide8"]!!.eightWay)
+        assertEquals(TouchInputMode.TAP, parsed["d_tap4"]?.mode)
+        assertFalse(parsed["d_tap4"]!!.eightWay)
+    }
+
+    @Test
+    fun eightWayDpadVibratesWhenMovingFromDiagonalToStraight() {
+        var presses = 0
+        var latest = AggregatedGamepadState()
+        val aggregator = GamepadInputAggregator(onPress = { presses++ }) { latest = it }
+
+        // Idle -> Straight UP (+1)
+        aggregator.updateWidget("w_dpad", WidgetInputContribution.fromInputs(listOf(GamepadInput.DPAD_UP)))
+        assertEquals(1, presses)
+
+        // Straight UP -> Diagonal UP+RIGHT (+1)
+        aggregator.updateWidget("w_dpad", WidgetInputContribution.fromInputs(listOf(GamepadInput.DPAD_UP, GamepadInput.DPAD_RIGHT)))
+        assertEquals(2, presses)
+
+        // Diagonal UP+RIGHT -> Straight UP (+1)
+        aggregator.updateWidget("w_dpad", WidgetInputContribution.fromInputs(listOf(GamepadInput.DPAD_UP)))
+        assertEquals(3, presses)
+        assertEquals(XboxButtons.DPAD_UP, latest.buttons)
+
+        // Diagonal UP+RIGHT -> Straight RIGHT (+1)
+        aggregator.updateWidget("w_dpad", WidgetInputContribution.fromInputs(listOf(GamepadInput.DPAD_UP, GamepadInput.DPAD_RIGHT)))
+        assertEquals(4, presses)
+        aggregator.updateWidget("w_dpad", WidgetInputContribution.fromInputs(listOf(GamepadInput.DPAD_RIGHT)))
+        assertEquals(5, presses)
+        assertEquals(XboxButtons.DPAD_RIGHT, latest.buttons)
+
+        // Release to neutral -> no extra vibration
+        aggregator.updateWidget("w_dpad", WidgetInputContribution())
+        assertEquals(5, presses)
+        assertEquals(0, latest.buttons)
+    }
+
+    @Test
+    fun analogSticksTriggerSingleVibrationPerEngagement() {
+        var presses = 0
+        var stateChanges = 0
+        val aggregator = GamepadInputAggregator(onPress = { presses++ }) { stateChanges++ }
+
+        // Touch in deadzone engages stick highlight and vibrates once without extra drag buzz
+        aggregator.updateWidget("w_ls", WidgetInputContribution(lx = 0f, ly = 0f, touched = true))
+        assertEquals(1, presses)
+        assertEquals(0, stateChanges)
+
+        // Moving outside deadzone and continuing to move updates HID state without re-buzzing
+        aggregator.updateWidget("w_ls", WidgetInputContribution(lx = 0.4f, ly = 0.2f, touched = true))
+        assertEquals(1, presses)
+        assertEquals(1, stateChanges)
+        aggregator.updateWidget("w_ls", WidgetInputContribution(lx = 0.8f, ly = -0.3f, touched = true))
+        assertEquals(1, presses)
+        assertEquals(2, stateChanges)
+
+        // Release does not buzz; re-engaging off-center buzzes once
+        aggregator.updateWidget("w_ls", WidgetInputContribution())
+        assertEquals(1, presses)
+        aggregator.updateWidget("w_ls", WidgetInputContribution(lx = -0.5f, ly = 0.5f, touched = true))
+        assertEquals(2, presses)
+
+        // Simultaneous double-tap L3 + touch emits one haptic tick
+        aggregator.updateWidget("w_ls", WidgetInputContribution())
+        aggregator.updateWidget("w_ls", WidgetInputContribution(buttonsMask = XboxButtons.LSB, touched = true))
+        assertEquals(3, presses)
+
+        // Gyro moving the stick is not a touch: steering through center must not buzz
+        aggregator.updateWidget("gyro", WidgetInputContribution(rx = 0.35f))
+        aggregator.updateWidget("gyro", WidgetInputContribution())
+        aggregator.updateWidget("gyro", WidgetInputContribution(rx = -0.4f))
+        assertEquals(3, presses)
+    }
+
+    @Test
     fun aggregatorCombinesOverlappingButtonsAndFloatingTriggersSafely() {
         var latest = AggregatedGamepadState()
         val aggregator = GamepadInputAggregator { latest = it }
@@ -92,14 +191,18 @@ class LayoutSystemTest {
         aggregator.updateWidget("btn_a", WidgetInputContribution.fromSingleInput(GamepadInput.A, true))
         aggregator.updateWidget("pad_abxy", WidgetInputContribution.fromSingleInput(GamepadInput.A, true))
         assertTrue((latest.buttons and XboxButtons.A) != 0)
+        assertTrue(aggregator.state.value.isPressed(GamepadInput.A))
+        assertFalse(aggregator.state.value.isPressed(GamepadInput.B))
 
         // Release one -> A remains pressed
         aggregator.updateWidget("btn_a", WidgetInputContribution())
         assertTrue((latest.buttons and XboxButtons.A) != 0)
+        assertTrue(aggregator.state.value.isPressed(GamepadInput.A))
 
         // Release second -> A is released
         aggregator.updateWidget("pad_abxy", WidgetInputContribution())
         assertEquals(0, latest.buttons and XboxButtons.A)
+        assertFalse(aggregator.state.value.isPressed(GamepadInput.A))
 
         // Combine floating LT (0.42f) with analog double-tap RT (1.0f) and partial RT (0.3f)
         aggregator.updateWidget("shoulder_l", WidgetInputContribution(lt = 0.42f))
@@ -109,6 +212,8 @@ class LayoutSystemTest {
         assertEquals(0.42f, latest.lt, 0.0001f)
         assertEquals(1.0f, latest.rt, 0.0001f)
         assertEquals(0.8f, latest.rx, 0.0001f)
+        assertTrue(aggregator.state.value.isPressed(GamepadInput.LT))
+        assertTrue(aggregator.state.value.isPressed(GamepadInput.RT))
 
         // Deleting an active widget clears its held contribution
         aggregator.removeWidget("rs")
@@ -117,6 +222,26 @@ class LayoutSystemTest {
 
         aggregator.clearAll()
         assertEquals(AggregatedGamepadState(), latest)
+        assertEquals(AggregatedGamepadState(), aggregator.state.value)
+    }
+
+    @Test
+    fun hapticScaleDefaultsToFourXAndPersists() {
+        var savedJson: String? = null
+        val repo = LayoutRepository(object : LayoutStore {
+            override fun load(): String? = savedJson
+            override fun save(json: String) { savedJson = json }
+        })
+
+        assertEquals(4f, repo.document.value.hapticScale, 0.0001f)
+
+        repo.setHapticScale(2.5f)
+        assertEquals(2.5f, repo.document.value.hapticScale, 0.0001f)
+        val reloaded = LayoutsDocument.fromJsonString(savedJson!!)!!
+        assertEquals(2.5f, reloaded.hapticScale, 0.0001f)
+
+        repo.setHapticScale(99f)
+        assertEquals(LayoutsDocument.MAX_HAPTIC_SCALE, repo.document.value.hapticScale, 0.0001f)
     }
 
     @Test
