@@ -192,7 +192,6 @@ fun GamepadScreen(
     currentMode: AppMode,
     onModeChange: (AppMode) -> Unit
 ) {
-    val isConnected by bleServer.isConnected.collectAsState()
     val bleState by bleServer.bleState.collectAsState()
     val lastConnectedName by bleServer.lastConnectedName.collectAsState()
 
@@ -439,7 +438,7 @@ fun GamepadScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (isConnected) {
+                if (bleState is BleState.Connected) {
                     Button(
                         onClick = { bleServer.stateMachine.onUiEvent(BleUiEvent.Click) },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
