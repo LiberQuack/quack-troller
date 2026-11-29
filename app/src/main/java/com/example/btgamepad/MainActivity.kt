@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -39,7 +40,11 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.btgamepad.ble.state.BleState
 import com.example.btgamepad.ble.state.BleUiEvent
+import com.example.btgamepad.layout.AndroidMotionSource
 import com.example.btgamepad.layout.GamepadInputAggregator
+import com.example.btgamepad.layout.InputBindingsEngine
+import com.example.btgamepad.layout.InputEnvironment
+import com.example.btgamepad.layout.LocalInputEnvironment
 import com.example.btgamepad.layout.LayoutRepository
 import com.example.btgamepad.layout.getInstance
 import com.example.btgamepad.ui.AppMode
@@ -53,6 +58,16 @@ import rikka.shizuku.Shizuku
 class MainActivity : ComponentActivity() {
 
     private lateinit var bleServer: BleGamepadServer
+
+    // Set by the gamepad screen; returns true when a key is bound so Android doesn't also act on it (volume...)
+    var keyRouter: ((KeyEvent) -> Boolean)? = null
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (keyRouter?.invoke(event) == true) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
     private val SHIZUKU_PERMISSION_CODE = 5001
 
@@ -203,9 +218,42 @@ fun GamepadScreen(
     var isEditMode by remember { mutableStateOf(false) }
 
     val aggregator = remember {
-        GamepadInputAggregator { state -> bleServer.sendReport(state.toReport()) }
+        GamepadInputAggregator(onPress = PressHaptics(context)::tick) { state -> bleServer.sendReport(state.toReport()) }
     }
     DisposableEffect(Unit) { onDispose { aggregator.clearAll() } }
+
+    val scope = rememberCoroutineScope()
+    val engine = remember { InputBindingsEngine(aggregator, scope) }
+    val motion = remember { AndroidMotionSource(context, engine::onMotion) }
+    val environment = remember {
+        InputEnvironment(
+            engine = engine,
+            motionUnavailableReason = motion.unavailableReason,
+            keysNote = "Keys work while this screen is open. In overlay mode volume and media keys work through Shizuku.",
+            keyName = { androidKeyName(it.nativeKeyEvent.keyCode) }
+        )
+    }
+    val bindings = activeLayout.bindings
+    LaunchedEffect(bindings) { engine.bindings = bindings }
+    // Sensors only run while the layout uses them
+    DisposableEffect(bindings.usesMotion) {
+        if (bindings.usesMotion) {
+            motion.start()
+        }
+        onDispose { motion.stop() }
+    }
+    DisposableEffect(engine) {
+        val activity = context as MainActivity
+        activity.keyRouter = { event ->
+            val key = androidKeyName(event.keyCode)
+            if (event.repeatCount > 0) {
+                engine.isBound(key)
+            } else {
+                engine.onKey(key, event.action == KeyEvent.ACTION_DOWN)
+            }
+        }
+        onDispose { activity.keyRouter = null }
+    }
 
     fun dispatchDuckEvent(event: BleUiEvent) {
         if (event is BleUiEvent.LongClick) {
@@ -292,195 +340,197 @@ fun GamepadScreen(
         )
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp)) {
-        // Top status and Bluetooth connection action bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Left: Mode Switcher + Active Layout Picker
+    CompositionLocalProvider(LocalInputEnvironment provides environment) {
+        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp)) {
+            // Top status and Bluetooth connection action bar
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                ModeToggleSwitch(currentMode = currentMode, onModeChange = onModeChange)
-
-                Surface(
-                    color = Color(0xFF242535),
-                    shape = RoundedCornerShape(10.dp),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF3E4058)),
-                    modifier = Modifier
-                        .height(34.dp)
-                        .clickable { showLayoutManager = true }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text("📐", fontSize = 11.sp)
-                        Text(
-                            text = activeLayout.name,
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 88.dp)
-                        )
-                        Text("▾", color = Color(0xFF81D4FA), fontSize = 11.sp)
-                    }
-                }
-
-                IconButton(
-                    onClick = { isEditMode = !isEditMode },
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (isEditMode) Color(0xFF00E5FF) else Color(0xFF242535))
-                        .border(
-                            1.dp,
-                            if (isEditMode) Color(0xFF00E5FF) else Color(0xFF3E4058),
-                            RoundedCornerShape(10.dp)
-                        )
-                ) {
-                    Icon(
-                        Icons.Default.Edit,
-                        contentDescription = "Edit Layout",
-                        tint = if (isEditMode) Color.Black else Color.White,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-
-            // Center: Status Label + Duck Guide Button + BT Name Label
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.End,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when (bleState) {
-                                        is BleState.Connected -> Color(0xFF00E676)
-                                        is BleState.Pairing -> Color(0xFF00E5FF)
-                                        is BleState.PairingBonding -> Color(0xFFFFB300)
-                                        is BleState.Reconnecting -> Color(0xFF2979FF)
-                                        is BleState.Deactivated -> Color(0xFF757588)
-                                    }
-                                )
-                        )
-                        Text(
-                            text = when (val st = bleState) {
-                                is BleState.Connected -> "Connected: ${bleServer.connectedDevice?.name ?: lastConnectedName.ifEmpty { "Host" }}"
-                                is BleState.Pairing -> "Pairing / Sync"
-                                is BleState.PairingBonding -> "Bonding: ${st.address}..."
-                                is BleState.Reconnecting -> "Reconnecting (${st.attempt})..."
-                                is BleState.Deactivated -> "Disconnected"
-                            },
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 120.dp)
-                        )
-                    }
-                    if (bleState !is BleState.Connected && lastConnectedName.isNotEmpty()) {
-                        Text(
-                            text = "Last: $lastConnectedName",
-                            fontSize = 9.sp,
-                            color = Color(0xFFAAAAAA),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 120.dp)
-                        )
-                    }
-                }
-
-                DuckConnectionButton(
-                    state = bleState,
-                    onUiEvent = { event ->
-                        if (bleServer.adapter?.isEnabled == true) {
-                            dispatchDuckEvent(event)
-                            return@DuckConnectionButton
-                        }
-                        pendingDuckEvent = event
-                        enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-                    },
-                    size = 48.dp,
-                    usePixelDuck = true
-                )
-
-                Text(
-                    text = "BT: $phoneName",
-                    fontSize = 11.sp,
-                    color = Color(0xFF81D4FA),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 100.dp)
-                )
-            }
-
-            // Right Corner Action Buttons: Disconnect (if connected) & Bluetooth settings
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (bleState is BleState.Connected) {
+                // Left: Mode Switcher + Active Layout Picker
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ModeToggleSwitch(currentMode = currentMode, onModeChange = onModeChange)
+
+                    Surface(
+                        color = Color(0xFF242535),
+                        shape = RoundedCornerShape(10.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF3E4058)),
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clickable { showLayoutManager = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("📐", fontSize = 11.sp)
+                            Text(
+                                text = activeLayout.name,
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 88.dp)
+                            )
+                            Text("▾", color = Color(0xFF81D4FA), fontSize = 11.sp)
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { isEditMode = !isEditMode },
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isEditMode) Color(0xFF00E5FF) else Color(0xFF242535))
+                            .border(
+                                1.dp,
+                                if (isEditMode) Color(0xFF00E5FF) else Color(0xFF3E4058),
+                                RoundedCornerShape(10.dp)
+                            )
+                    ) {
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = "Edit Layout",
+                            tint = if (isEditMode) Color.Black else Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                // Center: Status Label + Duck Guide Button + BT Name Label
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when (bleState) {
+                                            is BleState.Connected -> Color(0xFF00E676)
+                                            is BleState.Pairing -> Color(0xFF00E5FF)
+                                            is BleState.PairingBonding -> Color(0xFFFFB300)
+                                            is BleState.Reconnecting -> Color(0xFF2979FF)
+                                            is BleState.Deactivated -> Color(0xFF757588)
+                                        }
+                                    )
+                            )
+                            Text(
+                                text = when (val st = bleState) {
+                                    is BleState.Connected -> "Connected: ${bleServer.connectedDevice?.name ?: lastConnectedName.ifEmpty { "Host" }}"
+                                    is BleState.Pairing -> "Pairing / Sync"
+                                    is BleState.PairingBonding -> "Bonding: ${st.address}..."
+                                    is BleState.Reconnecting -> "Reconnecting (${st.attempt})..."
+                                    is BleState.Deactivated -> "Disconnected"
+                                },
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 120.dp)
+                            )
+                        }
+                        if (bleState !is BleState.Connected && lastConnectedName.isNotEmpty()) {
+                            Text(
+                                text = "Last: $lastConnectedName",
+                                fontSize = 9.sp,
+                                color = Color(0xFFAAAAAA),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 120.dp)
+                            )
+                        }
+                    }
+
+                    DuckConnectionButton(
+                        state = bleState,
+                        onUiEvent = { event ->
+                            if (bleServer.adapter?.isEnabled == true) {
+                                dispatchDuckEvent(event)
+                                return@DuckConnectionButton
+                            }
+                            pendingDuckEvent = event
+                            enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                        },
+                        size = 48.dp,
+                        usePixelDuck = true
+                    )
+
+                    Text(
+                        text = "BT: $phoneName",
+                        fontSize = 11.sp,
+                        color = Color(0xFF81D4FA),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 100.dp)
+                    )
+                }
+
+                // Right Corner Action Buttons: Disconnect (if connected) & Bluetooth settings
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (bleState is BleState.Connected) {
+                        Button(
+                            onClick = { bleServer.stateMachine.onUiEvent(BleUiEvent.Click) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Text("Disconnect", fontSize = 11.sp, color = Color.White)
+                        }
+                    }
+
                     Button(
-                        onClick = { bleServer.stateMachine.onUiEvent(BleUiEvent.Click) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        onClick = {
+                            context.startActivity(
+                                Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E2E3E)),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF45455D)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.height(34.dp)
                     ) {
-                        Text("Disconnect", fontSize = 11.sp, color = Color.White)
+                        Text("Bluetooth Settings", fontSize = 11.sp, color = Color.White)
                     }
                 }
-
-                Button(
-                    onClick = {
-                        context.startActivity(
-                            Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E2E3E)),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF45455D)),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.height(34.dp)
-                ) {
-                    Text("Bluetooth Settings", fontSize = 11.sp, color = Color.White)
-                }
             }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // Customizable Gamepad Widget Canvas
+            GamepadLayoutCanvas(
+                layout = activeLayout,
+                isEditMode = isEditMode,
+                aggregator = aggregator,
+                repository = layoutRepo,
+                onExitEditMode = { isEditMode = false },
+                onOpenLayoutManager = { showLayoutManager = true },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
         }
-
-        Spacer(modifier = Modifier.height(4.dp))
-
-        // Customizable Gamepad Widget Canvas
-        GamepadLayoutCanvas(
-            layout = activeLayout,
-            isEditMode = isEditMode,
-            aggregator = aggregator,
-            repository = layoutRepo,
-            onExitEditMode = { isEditMode = false },
-            onOpenLayoutManager = { showLayoutManager = true },
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-        )
     }
 }
 

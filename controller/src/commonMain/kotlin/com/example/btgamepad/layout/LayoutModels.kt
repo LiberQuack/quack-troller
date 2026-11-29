@@ -13,10 +13,10 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 // Lenient readers: saved layouts may come from older versions or the other client
-private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
-private fun JsonObject.float(key: String, default: Float): Float = (this[key] as? JsonPrimitive)?.floatOrNull ?: default
-private fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
-private fun JsonObject.objects(key: String): List<JsonObject> = (this[key] as? JsonArray)?.filterIsInstance<JsonObject>() ?: emptyList()
+internal fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+internal fun JsonObject.float(key: String, default: Float): Float = (this[key] as? JsonPrimitive)?.floatOrNull ?: default
+internal fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
+internal fun JsonObject.objects(key: String): List<JsonObject> = (this[key] as? JsonArray)?.filterIsInstance<JsonObject>() ?: emptyList()
 
 enum class GamepadInput(
     val id: String,
@@ -213,17 +213,24 @@ data class WidgetConfig(
     }
 }
 
-data class GamepadLayout(val id: String, val name: String, val widgets: List<WidgetConfig>) {
+data class GamepadLayout(
+    val id: String,
+    val name: String,
+    val widgets: List<WidgetConfig>,
+    val bindings: InputBindings = InputBindings()
+) {
     fun toJson(): JsonObject = buildJsonObject {
         put("id", id); put("name", name)
         put("widgets", JsonArray(widgets.map { it.toJson() }))
+        put("bindings", bindings.toJson())
     }
 
     companion object {
         fun fromJson(obj: JsonObject): GamepadLayout = GamepadLayout(
             id = obj.str("id") ?: randomId(8),
             name = obj.str("name") ?: "Layout",
-            widgets = obj.objects("widgets").map(WidgetConfig::fromJson)
+            widgets = obj.objects("widgets").map(WidgetConfig::fromJson),
+            bindings = InputBindings.fromJson(obj.obj("bindings"))
         )
     }
 }

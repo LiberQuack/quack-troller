@@ -50,6 +50,7 @@ fun GamepadLayoutCanvas(
     var editingWidget by remember { mutableStateOf<WidgetConfig?>(null) }
     var showAddWidgetDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
+    var showBindings by remember { mutableStateOf(false) }
     var draftWidgets by remember(layout.id, layout.widgets) { mutableStateOf(layout.widgets) }
 
     LaunchedEffect(layout.id, isEditMode) { aggregator.clearAll() }
@@ -196,11 +197,16 @@ fun GamepadLayoutCanvas(
                     Text("Editing: ${layout.name}", color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     EditorChip("+ Add", Color(0xFF2979FF), Color.White) { showAddWidgetDialog = true }
                     EditorChip("↺ Reset", Color(0xFF3A3A50), Color(0xFFFFD54F)) { showResetConfirm = true }
+                    EditorChip("Keys & Motion", Color(0xFF3A3A50), Color.White) { showBindings = true }
                     EditorChip("Layouts", Color(0xFF3A3A50), Color.White) { onOpenLayoutManager() }
                     EditorChip("✓ Done", Color(0xFF00C853), Color.White) { selectedWidgetId = null; onExitEditMode() }
                 }
             }
         }
+    }
+
+    if (showBindings) {
+        InputBindingsDialog(layout = layout, repository = repository, onDismiss = { showBindings = false })
     }
 
     if (showAddWidgetDialog) {
@@ -277,7 +283,7 @@ private fun EditorChip(label: String, bg: Color, fg: Color, onClick: () -> Unit)
 }
 
 @Composable
-private fun ModalShell(
+internal fun ModalShell(
     title: String,
     onDismiss: () -> Unit,
     scrollable: Boolean = true,

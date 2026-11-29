@@ -213,7 +213,17 @@ If the phone UI shows **Connected** (Green duck icon), but inputs do not appear 
 - **The Issue**: Pairing is Numeric Comparison. If either side does not accept its dialog within the SMP timeout (30s), Android drops the bond (`BOND_BONDING -> BOND_NONE`) and the app falls back to Pairing mode. On Linux, `bluetoothctl connect` from a non-interactive shell has **no agent** to answer the confirmation — BlueZ reports `br-connection-key-missing` and gives up silently.
 - **Fix**: Pair from the desktop Bluetooth applet (KDE/GNOME register an agent and show the confirm dialog), or in an interactive `bluetoothctl` session (`agent on`, `default-agent`, then `pair`/`connect` and answer `yes`). Accept the matching dialog on the phone too.
 
-### 3. Browser Gamepad API Activation Requirement
+### 3. Reconnect Never Happens After a PC Reboot (Linux, BlueZ ≤ 5.88)
+- **The Issue**: The phone is bonded over both Classic and LE. For such dual-mode devices BlueZ never sets the kernel's *Address Resolution* device flag ([bluez/bluez#2356](https://github.com/bluez/bluez/issues/2356), closed as not planned), so the controller cannot resolve the phone's private LE address. Linux sees the advertisement but never connects; the app shows "Nothing is connecting". It works right after pairing and breaks after the next reboot or `bluetoothd` restart.
+- **Fix**: set the flag every time Bluetooth starts (replace the address with your phone's):
+  ```bash
+  # /etc/systemd/system/bluetooth.service.d/phone-gamepad.conf
+  [Service]
+  ExecStartPost=/bin/sh -c 'sleep 2; /usr/bin/btmgmt set-flags -t 1 -f 4 CC:F8:26:F3:81:0F'
+  ```
+  Then `systemctl daemon-reload && systemctl restart bluetooth`.
+
+### 4. Browser Gamepad API Activation Requirement
 - **The Issue**: By HTML5 Gamepad specification, browsers (Google Chrome, Brave, Edge, Firefox) **will NOT expose any connected gamepad** to web pages (including `https://hardwaretester.com/gamepad`) or fire `gamepadconnected` until a physical button is pressed while the browser tab is focused and active.
 - **Fix**:
   - Click on the `https://hardwaretester.com/gamepad` browser tab to focus the window.

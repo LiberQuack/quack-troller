@@ -41,9 +41,16 @@ import com.example.btgamepad.ui.GamepadLayoutCanvas
 import com.example.btgamepad.ui.LayoutManagerDialog
 import com.example.btgamepad.resources.Res
 import com.example.btgamepad.resources.symbols
+import com.example.btgamepad.layout.InputBindingsEngine
+import com.example.btgamepad.layout.InputEnvironment
+import com.example.btgamepad.layout.LocalInputEnvironment
+import androidx.compose.runtime.CompositionLocalProvider
 import kotlinx.browser.document
+import kotlinx.coroutines.MainScope
 import org.jetbrains.compose.resources.ExperimentalResourceApi
 import org.jetbrains.compose.resources.preloadFont
+
+private fun hapticTick(): Unit = js("{ if (navigator.vibrate) { navigator.vibrate(10); } }")
 
 private fun toggleFullscreen(): Unit =
     js("{ if (document.fullscreenElement) { document.exitFullscreen(); } else { document.documentElement.requestFullscreen(); } }")
@@ -57,12 +64,26 @@ fun main() {
         override fun load(): String? = null
         override fun save(json: String) = link.sendLayouts(json)
     })
-    val aggregator = GamepadInputAggregator { state -> link.sendReport(state.toReport()) }
+    val aggregator = GamepadInputAggregator(onPress = ::hapticTick) { state -> link.sendReport(state.toReport()) }
+    val engine = InputBindingsEngine(aggregator, MainScope())
+    val motionUnavailable = webMotionUnavailableReason()
+    if (motionUnavailable == null) {
+        listenWebMotion(engine::onMotion)
+    }
+    // Repeats of a held key only need to know whether to suppress the browser's default action
+    listenWebKeys { key, down, repeat -> if (repeat) engine.isBound(key) else engine.onKey(key, down) }
+    val environment = InputEnvironment(
+        engine = engine,
+        motionUnavailableReason = motionUnavailable,
+        keysNote = "Keyboard keys work while this page has focus. Browsers can't read the phone's volume keys."
+    )
     link.connect()
 
     ComposeViewport(document.body!!) {
         WithSymbolFont {
-            WebGamepadApp(repository, aggregator, link)
+            CompositionLocalProvider(LocalInputEnvironment provides environment) {
+                WebGamepadApp(repository, aggregator, link)
+            }
         }
     }
 }
@@ -87,6 +108,8 @@ private fun WithSymbolFont(content: @Composable () -> Unit) {
 @Composable
 private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInputAggregator, link: ServerLink) {
     val doc by repository.document.collectAsState()
+    val engine = LocalInputEnvironment.current?.engine
+    LaunchedEffect(doc.activeLayout().bindings) { engine?.bindings = doc.activeLayout().bindings }
     val status by link.status
     val slot by link.slotLabel
     var isEditMode by remember { mutableStateOf(false) }

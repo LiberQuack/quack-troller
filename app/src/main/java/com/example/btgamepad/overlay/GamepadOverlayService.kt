@@ -47,9 +47,12 @@ import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
 import com.example.btgamepad.DebugLogManager
 import com.example.btgamepad.IGamepadInputService
+import com.example.btgamepad.IKeyListener
+import com.example.btgamepad.OVERLAY_KEY_CODES
 import com.example.btgamepad.MainActivity
 import com.example.btgamepad.PixelDuckIcon
 import com.example.btgamepad.R
+import com.example.btgamepad.PressHaptics
 import com.example.btgamepad.layout.*
 import com.example.btgamepad.service.GamepadUserService
 import com.example.btgamepad.widgets.RenderGamepadWidget
@@ -86,7 +89,19 @@ class GamepadOverlayService : Service() {
     private val overlayOpacity = mutableStateOf(0.70f)
     private val isShizukuConnected = mutableStateOf(false)
 
-    private val aggregator = GamepadInputAggregator { state -> sendReport(state.toReport()) }
+    private val aggregator by lazy {
+        GamepadInputAggregator(onPress = PressHaptics(this)::tick) { state -> sendReport(state.toReport()) }
+    }
+    private val engine by lazy { InputBindingsEngine(aggregator, serviceScope) }
+    private val motion by lazy { AndroidMotionSource(this, engine::onMotion) }
+
+    // Physical keys arrive from the Shizuku process on a binder thread
+    private val keyListener = object : IKeyListener.Stub() {
+        override fun onKey(code: Int, down: Boolean) {
+            val key = OVERLAY_KEY_CODES.entries.firstOrNull { it.value == code }?.key ?: return
+            serviceScope.launch { engine.onKey(key, down) }
+        }
+    }
 
     private data class WidgetIsland(
         val widgetId: String,
@@ -106,7 +121,7 @@ class GamepadOverlayService : Service() {
         )
             .daemon(false)
             .processNameSuffix("uinput_driver")
-            .version(2)
+            .version(3)
     }
 
     private val shizukuConnection = object : ServiceConnection {
@@ -125,6 +140,7 @@ class GamepadOverlayService : Service() {
             } catch (e: Exception) {
                 DebugLogManager.e("GamepadOverlayService", "initVirtualGamepad failed", e)
             }
+            grabBoundKeys(engine.bindings)
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -160,12 +176,41 @@ class GamepadOverlayService : Service() {
 
         serviceScope.launch {
             layoutRepository.document.collect { doc ->
+                applyBindings(doc.activeLayout().bindings)
                 if (isLocalDragCommit) {
                     isLocalDragCommit = false
                     return@collect
                 }
                 syncWidgetIslandsWithLayout(doc.activeLayout())
             }
+        }
+    }
+
+    private fun applyBindings(bindings: InputBindings) {
+        if (engine.bindings == bindings) {
+            return
+        }
+        engine.bindings = bindings
+        if (bindings.usesMotion) {
+            motion.start()
+        } else {
+            motion.stop()
+        }
+        grabBoundKeys(bindings)
+    }
+
+    // Only keys bound in the layout are taken from Android; the rest keep their normal behaviour
+    private fun grabBoundKeys(bindings: InputBindings) {
+        val service = virtualGamepadService ?: return
+        val codes = bindings.keys.mapNotNull { OVERLAY_KEY_CODES[it.key] }.toIntArray()
+        try {
+            if (codes.isEmpty()) {
+                service.releaseKeys()
+                return
+            }
+            service.grabKeys(codes, keyListener)
+        } catch (e: Exception) {
+            DebugLogManager.e("GamepadOverlayService", "Physical key grab failed", e)
         }
     }
 
@@ -201,6 +246,7 @@ class GamepadOverlayService : Service() {
         DebugLogManager.i("GamepadOverlayService", "onDestroy called")
         _isRunning.value = false
         serviceScope.cancel()
+        motion.stop()
         aggregator.clearAll()
 
         try {
@@ -225,6 +271,7 @@ class GamepadOverlayService : Service() {
 
         if (isUserServiceBound) {
             try {
+                virtualGamepadService?.releaseKeys()
                 virtualGamepadService?.releaseDevice()
                 Shizuku.unbindUserService(shizukuArgs, shizukuConnection, true)
             } catch (e: Exception) {

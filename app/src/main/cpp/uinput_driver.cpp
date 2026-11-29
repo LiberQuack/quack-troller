@@ -1,7 +1,11 @@
 #include <jni.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <poll.h>
 #include <cstring>
+#include <string>
+#include <vector>
 #include <linux/uinput.h>
 #include <android/log.h>
 
@@ -157,4 +161,124 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_example_btgamepad_service_GamepadUserService_nativeRelease(
     JNIEnv* /* env */, jobject /* thiz */) {
     release_device();
+}
+
+// Physical keys (volume...) read straight from their input devices while the overlay runs.
+// A grabbed device stops reaching Android, so a bound volume key no longer changes the volume.
+static std::vector<int> g_key_fds;
+static int g_wake_pipe[2] = {-1, -1};
+
+static bool device_has_key(int fd, int code) {
+    unsigned long bits[KEY_MAX / (8 * sizeof(unsigned long)) + 1];
+    std::memset(bits, 0, sizeof(bits));
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(bits)), bits) < 0) {
+        return false;
+    }
+    const size_t per_word = 8 * sizeof(unsigned long);
+    return (bits[code / per_word] >> (code % per_word)) & 1UL;
+}
+
+static void close_key_devices() {
+    for (int fd : g_key_fds) {
+        ioctl(fd, EVIOCGRAB, 0);
+        close(fd);
+    }
+    g_key_fds.clear();
+    for (int& end : g_wake_pipe) {
+        if (end >= 0) {
+            close(end);
+            end = -1;
+        }
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_example_btgamepad_service_GamepadUserService_nativeGrabKeys(
+    JNIEnv* env, jobject /* thiz */, jintArray codes) {
+
+    close_key_devices();
+    jsize count = env->GetArrayLength(codes);
+    std::vector<jint> wanted(count);
+    env->GetIntArrayRegion(codes, 0, count, wanted.data());
+
+    DIR* dir = opendir("/dev/input");
+    if (dir == nullptr) {
+        LOGE("Cannot list /dev/input");
+        return 0;
+    }
+    while (dirent* entry = readdir(dir)) {
+        if (std::strncmp(entry->d_name, "event", 5) != 0) {
+            continue;
+        }
+        std::string path = std::string("/dev/input/") + entry->d_name;
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        if (fd < 0) {
+            continue;
+        }
+        bool wanted_here = false;
+        for (jint code : wanted) {
+            wanted_here = wanted_here || device_has_key(fd, code);
+        }
+        // Never take the power key away from the system
+        if (!wanted_here || device_has_key(fd, KEY_POWER)) {
+            close(fd);
+            continue;
+        }
+        if (ioctl(fd, EVIOCGRAB, 1) < 0) {
+            LOGE("EVIOCGRAB failed for %s", path.c_str());
+        }
+        g_key_fds.push_back(fd);
+        LOGI("Grabbed key device %s", path.c_str());
+    }
+    closedir(dir);
+    if (pipe(g_wake_pipe) < 0) {
+        LOGE("pipe failed");
+    }
+    return static_cast<jint>(g_key_fds.size());
+}
+
+// Blocks until a key goes down or up: returns (code << 1) | down, or -1 once released
+extern "C" JNIEXPORT jint JNICALL
+Java_com_example_btgamepad_service_GamepadUserService_nativeReadKey(
+    JNIEnv* /* env */, jobject /* thiz */) {
+
+    std::vector<pollfd> fds;
+    fds.push_back({g_wake_pipe[0], POLLIN, 0});
+    for (int fd : g_key_fds) {
+        fds.push_back({fd, POLLIN, 0});
+    }
+    while (true) {
+        if (poll(fds.data(), fds.size(), -1) < 0) {
+            return -1;
+        }
+        if (fds[0].revents != 0) {
+            return -1;
+        }
+        for (size_t i = 1; i < fds.size(); i++) {
+            if ((fds[i].revents & POLLIN) == 0) {
+                continue;
+            }
+            input_event ev;
+            while (read(fds[i].fd, &ev, sizeof(ev)) == sizeof(ev)) {
+                // value 2 is auto-repeat while held
+                if (ev.type == EV_KEY && ev.value != 2) {
+                    return (ev.code << 1) | (ev.value ? 1 : 0);
+                }
+            }
+        }
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_btgamepad_service_GamepadUserService_nativeWakeKeyReader(
+    JNIEnv* /* env */, jobject /* thiz */) {
+    if (g_wake_pipe[1] >= 0) {
+        write(g_wake_pipe[1], "x", 1);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_btgamepad_service_GamepadUserService_nativeCloseKeys(
+    JNIEnv* /* env */, jobject /* thiz */) {
+    close_key_devices();
 }

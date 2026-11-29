@@ -108,6 +108,14 @@ class LayoutRepository(private val store: LayoutStore) {
         saveDocumentInternal(current.copy(layouts = updated))
     }
 
+    fun updateBindings(layoutId: String, bindings: InputBindings) {
+        val current = _document.value
+        val updated = current.layouts.map {
+            if (it.id == layoutId) it.copy(bindings = bindings) else it
+        }
+        saveDocumentInternal(current.copy(layouts = updated))
+    }
+
     fun updateLayoutWidgets(layoutId: String, widgets: List<WidgetConfig>) {
         val current = _document.value
         val clamped = widgets.map { it.clamped() }

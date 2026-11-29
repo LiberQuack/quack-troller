@@ -52,6 +52,7 @@ data class AggregatedGamepadState(
  * button, stick, or trigger never clobber each other.
  */
 class GamepadInputAggregator(
+    private val onPress: () -> Unit = {},
     private val onStateChanged: (AggregatedGamepadState) -> Unit
 ) {
     private val contributions = linkedMapOf<String, WidgetInputContribution>()
@@ -105,9 +106,16 @@ class GamepadInputAggregator(
             lt = lt.coerceIn(0f, 1f),
             rt = rt.coerceIn(0f, 1f)
         )
-        if (next != lastDispatched) {
-            lastDispatched = next
-            onStateChanged(next)
+        if (next == lastDispatched) {
+            return
         }
+        // A button that wasn't held before, or a trigger leaving rest, is a new press worth a haptic tick
+        val newButtons = next.buttons and lastDispatched.buttons.inv()
+        val triggerPulled = (next.lt > 0f && lastDispatched.lt == 0f) || (next.rt > 0f && lastDispatched.rt == 0f)
+        lastDispatched = next
+        if (newButtons != 0 || triggerPulled) {
+            onPress()
+        }
+        onStateChanged(next)
     }
 }
