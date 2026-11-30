@@ -37,7 +37,8 @@ private const val LATENCY_REPORT_MS = 1000
 // WebSocket to the desktop server for layouts and signaling; inputs go over a WebRTC data channel
 // when it opens, the WebSocket otherwise
 /** [host] is "ip:port" of the desktop server: the page's own origin, or the PC named by the published page's ?server= */
-class ServerLink(private val host: String, private val onLayouts: (JsonObject) -> Unit) : PadLink {
+/** [manager]: only edits layouts (the desktop's "Manage layouts"): no player slot, no inputs, no WebRTC */
+class ServerLink(private val host: String, private val manager: Boolean, private val onLayouts: (JsonObject) -> Unit) : PadLink {
     override val status = mutableStateOf(LinkStatus.CONNECTING)
     override val slotLabel = mutableStateOf("")
     override val latency = mutableStateOf(Latency(null, "WebSocket"))
@@ -63,14 +64,20 @@ class ServerLink(private val host: String, private val onLayouts: (JsonObject) -
         if (window.location.protocol == "https:" && host == window.location.host) {
             proto = "wss:"
         }
-        val ws = WebSocket("$proto//$host/ws")
+        var role = ""
+        if (manager) {
+            role = "?role=manager"
+        }
+        val ws = WebSocket("$proto//$host/ws$role")
         var opened = false
         ws.onopen = {
             opened = true
             problem.value = null
             status.value = LinkStatus.CONNECTED
-            rtc.start()
-            lastReport?.let(::sendBytes)
+            if (!manager) {
+                rtc.start()
+                lastReport?.let(::sendBytes)
+            }
         }
         ws.onmessage = { event -> handleMessage(event.data.toString()) }
         ws.onclose = {
@@ -86,6 +93,9 @@ class ServerLink(private val host: String, private val onLayouts: (JsonObject) -
     }
 
     override fun sendReport(report: ByteArray) {
+        if (manager) {
+            return
+        }
         val bytes = Int8Array(report.size)
         report.forEachIndexed { i, b -> bytes[i] = b }
         lastReport = bytes
@@ -122,7 +132,7 @@ class ServerLink(private val host: String, private val onLayouts: (JsonObject) -
 
     // Shows the player their own lag and tells the desktop, which lists every player's
     private fun reportLatency() {
-        if (status.value != LinkStatus.CONNECTED) {
+        if (manager || status.value != LinkStatus.CONNECTED) {
             return
         }
         val rtcRtt = rtc.rttMs()

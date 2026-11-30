@@ -109,7 +109,7 @@ private fun createLink(onLayouts: (JsonObject) -> Unit): Pair<PadLink, LayoutSto
         return BleLink() to store
     }
     server?.let { window.localStorage.setItem(SERVER_KEY, it) }
-    val link = ServerLink(server ?: window.location.host, onLayouts)
+    val link = ServerLink(server ?: window.location.host, isManagerPage(), onLayouts)
     val store = object : LayoutStore {
         override fun load(): String? = null
         override fun save(json: String) = link.sendLayouts(json)
@@ -118,6 +118,9 @@ private fun createLink(onLayouts: (JsonObject) -> Unit): Pair<PadLink, LayoutSto
 }
 
 private fun isPublishedPage(): Boolean = window.location.protocol == "https:"
+
+// The desktop app's "Manage layouts" opens this page with ?manage=1: layout editing only, not a player
+private fun isManagerPage(): Boolean = js("new URLSearchParams(window.location.search).get('manage') === '1'")
 
 private fun serverParam(): String? = js("new URLSearchParams(window.location.search).get('server')")
 
@@ -156,7 +159,8 @@ private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInput
     val latency by link.latency
     val problem by link.problem
     var isEditMode by remember { mutableStateOf(false) }
-    var showLayouts by remember { mutableStateOf(false) }
+    val manager = remember { isManagerPage() }
+    var showLayouts by remember { mutableStateOf(manager) }
     var showLatencyHelp by remember { mutableStateOf(false) }
     var showWifiConnect by remember { mutableStateOf(false) }
 
@@ -175,13 +179,13 @@ private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInput
             verticalAlignment = Alignment.CenterVertically
         ) {
             val (dotColor, statusText) = when (status) {
-                LinkStatus.CONNECTED -> Color(0xFF00E676) to "Connected $slot"
+                LinkStatus.CONNECTED -> Color(0xFF00E676) to (if (manager) "Layout manager" else "Connected $slot")
                 LinkStatus.CONNECTING -> Color(0xFF2979FF) to "Connecting..."
                 LinkStatus.DISCONNECTED -> Color(0xFF757588) to "Disconnected"
             }
             Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
             Text(statusText, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            if (status == LinkStatus.CONNECTED) {
+            if (status == LinkStatus.CONNECTED && !manager) {
                 LatencyChip(latency) { showLatencyHelp = true }
             }
             val connectLabel = link.connectLabel

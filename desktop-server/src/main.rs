@@ -400,12 +400,66 @@ pub async fn ws_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(conn): ConnectInfo<ConnInfo>,
 ) -> impl IntoResponse {
+    if query.get("role").is_some_and(|r| r == "manager") {
+        return ws.on_upgrade(move |socket| handle_manager(socket, state));
+    }
     let client_id = extract_cookie(&headers, CLIENT_COOKIE_NAME)
         .or_else(|| query.get("clientId").filter(|id| is_valid_client_id(id)).cloned())
         .unwrap_or_else(generate_client_id);
     let local_ip = conn.local.map(|a| a.ip());
 
     ws.on_upgrade(move |socket| handle_socket(socket, state, client_id, local_ip))
+}
+
+/// The layout editor (desktop "Manage layouts"): syncs and saves layouts like a player does, but takes
+/// no player slot, so no virtual gamepad appears and the player list isn't affected
+async fn handle_manager(socket: WebSocket, state: Arc<AppState>) {
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+    let mut layouts_rx = state.layouts_tx.subscribe();
+    let mut serving = state.serving.subscribe();
+    let init = layouts_sync_msg(&*state.layouts.read().await);
+    if ws_sender.send(Message::Text(init)).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            _ = serving.changed() => {
+                if !*serving.borrow() {
+                    break;
+                }
+            }
+            sync = layouts_rx.recv() => {
+                let msg = match sync {
+                    Ok(msg) => msg,
+                    Err(broadcast::error::RecvError::Lagged(_)) => layouts_sync_msg(&*state.layouts.read().await),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if ws_sender.send(Message::Text(msg)).await.is_err() {
+                    break;
+                }
+            }
+            incoming = ws_receiver.next() => {
+                let Some(Ok(msg)) = incoming else { break };
+                let Message::Text(text) = msg else {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                    continue;
+                };
+                let Ok(ctrl) = serde_json::from_str::<WsControlMessage>(&text) else { continue };
+                if ctrl.msg_type == "update_layouts" && !ctrl.data.is_null() {
+                    update_and_broadcast_layouts(&state, ctrl.data).await;
+                    continue;
+                }
+                if ctrl.msg_type == "request_layouts" {
+                    let msg = layouts_sync_msg(&*state.layouts.read().await);
+                    if ws_sender.send(Message::Text(msg)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The local address a browser's TCP connection reached: the one interface its WebRTC probes can also reach

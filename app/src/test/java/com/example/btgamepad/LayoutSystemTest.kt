@@ -114,6 +114,19 @@ class LayoutSystemTest {
     }
 
     @Test
+    fun glideDeadzonePersistsDefaultsAndClamps() {
+        val dpad = DefaultLayouts.defaultWidgets().first { it.type == WidgetType.DPAD }
+        assertEquals(WidgetConfig.DEFAULT_DEADZONE, dpad.deadzone, 0.0001f)
+
+        val doc = LayoutsDocument(activeLayoutId = "l", layouts = listOf(GamepadLayout("l", "L", listOf(dpad.copy(deadzone = 0.3f)))))
+        val parsed = LayoutsDocument.fromJsonString(doc.toJsonString())!!.activeLayout().widgets.first()
+        assertEquals(0.3f, parsed.deadzone, 0.0001f)
+
+        assertEquals(WidgetConfig.MAX_DEADZONE, dpad.copy(deadzone = 3f).clamped().deadzone, 0.0001f)
+        assertEquals(0f, dpad.copy(deadzone = -1f).clamped().deadzone, 0.0001f)
+    }
+
+    @Test
     fun eightWayDpadVibratesWhenMovingFromDiagonalToStraight() {
         var presses = 0
         var latest = AggregatedGamepadState()

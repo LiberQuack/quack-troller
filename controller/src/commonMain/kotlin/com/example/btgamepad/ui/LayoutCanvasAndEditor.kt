@@ -339,7 +339,7 @@ private fun ModeOptionCards(selected: TouchInputMode, subtitle: (TouchInputMode)
 @Composable
 private fun RatioSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = Color.LightGray, fontSize = 11.sp, modifier = Modifier.width(46.dp))
+        Text(label, color = Color.LightGray, fontSize = 11.sp, modifier = Modifier.width(58.dp))
         Slider(value = value, onValueChange = onChange, valueRange = range, modifier = Modifier.weight(1f).height(26.dp))
         Text("${(value * 100).toInt()}%", color = Color.White, fontSize = 11.sp)
     }
@@ -407,6 +407,10 @@ fun WidgetConfigDialog(
                             onCheckedChange = { draft = draft.copy(eightWay = it) }
                         )
                     }
+                }
+                if (draft.mode == TouchInputMode.GLIDE) {
+                    RatioSlider("Deadzone", draft.deadzone, 0f..WidgetConfig.MAX_DEADZONE) { draft = draft.copy(deadzone = it).clamped() }
+                    Text("Glide: how far to slide before a direction registers", color = Color(0xFFB0B0C0), fontSize = 10.sp)
                 }
                 Text(
                     if (draft.type == WidgetType.FOUR_BUTTON) "Assign 1 to 4 Buttons" else "Directional Slots (Max 2 Neighbor Inputs)",

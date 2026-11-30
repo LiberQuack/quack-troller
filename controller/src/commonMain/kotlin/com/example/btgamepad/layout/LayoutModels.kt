@@ -149,7 +149,9 @@ data class WidgetConfig(
     val stickSide: StickSide = StickSide.LEFT,
     val doubleTapAction: GamepadInput? = null,
     val shoulderSide: ShoulderSideConfig = ShoulderSideConfig.LEFT,
-    val eightWay: Boolean = false
+    val eightWay: Boolean = false,
+    // Glide mode (D-pad, 4 buttons): how far, as a fraction of the widget's radius, a finger must slide from where it landed
+    val deadzone: Float = DEFAULT_DEADZONE
 ) {
     fun keepsSquareAspect(): Boolean = when (type) {
         WidgetType.SINGLE_BUTTON -> shape != ButtonShape.RECTANGLE
@@ -174,7 +176,10 @@ data class WidgetConfig(
         val maxH = if (type == WidgetType.SINGLE_BUTTON || type == WidgetType.SHOULDER_GROUP) 0.45f else 0.85f
         val h = heightRatio.coerceIn(minH, maxH)
         val w = if (keepsSquareAspect()) h else widthRatio.coerceIn(0.10f, 1.35f)
-        return copy(x = x.coerceIn(0f, 1f), y = y.coerceIn(0f, 1f), widthRatio = w, heightRatio = h)
+        return copy(
+            x = x.coerceIn(0f, 1f), y = y.coerceIn(0f, 1f), widthRatio = w, heightRatio = h,
+            deadzone = deadzone.coerceIn(0f, MAX_DEADZONE)
+        )
     }
 
     fun toJson(): JsonObject = buildJsonObject {
@@ -188,9 +193,13 @@ data class WidgetConfig(
         put("doubleTapAction", doubleTapAction?.id)
         put("shoulderSide", shoulderSide.id)
         put("eightWay", eightWay)
+        put("deadzone", deadzone)
     }
 
     companion object {
+        const val DEFAULT_DEADZONE = 0.10f
+        const val MAX_DEADZONE = 0.5f
+
         fun fromJson(obj: JsonObject): WidgetConfig {
             val type = WidgetType.fromId(obj.str("type"))
             var defaultMode = "glide"
@@ -214,7 +223,8 @@ data class WidgetConfig(
                 stickSide = StickSide.fromId(obj.str("stickSide")),
                 doubleTapAction = GamepadInput.fromId(obj.str("doubleTapAction")),
                 shoulderSide = ShoulderSideConfig.fromId(obj.str("shoulderSide")),
-                eightWay = obj.bool("eightWay", legacy8Way)
+                eightWay = obj.bool("eightWay", legacy8Way),
+                deadzone = obj.float("deadzone", DEFAULT_DEADZONE)
             ).clamped()
         }
     }

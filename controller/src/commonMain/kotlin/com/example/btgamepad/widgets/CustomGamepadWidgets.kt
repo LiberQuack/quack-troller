@@ -220,6 +220,7 @@ fun PadWidget(
 
     val isGlide = config.mode == TouchInputMode.GLIDE
     val isEightWay = isDpad && config.eightWay
+    val deadzonePx = config.deadzone * sizePx / 2f
 
     LaunchedEffect(enabled, config.mode, isEightWay, config.slots) {
         if (!enabled) {
@@ -244,7 +245,7 @@ fun PadWidget(
     val gestureModifier = if (!enabled) {
         Modifier
     } else if (isGlide) {
-        Modifier.pointerInput(config.id, config.slots, sizePx, isDpad, isEightWay) {
+        Modifier.pointerInput(config.id, config.slots, sizePx, isDpad, isEightWay, deadzonePx) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val origin = down.position
@@ -262,7 +263,7 @@ fun PadWidget(
                     if (!ptr.pressed) break
                     relativeTrail.add(ptr.position - origin)
                     if (isEightWay) {
-                        val next = hit8WaySlots(config.slots, origin, ptr.position, 5f)
+                        val next = hit8WaySlots(config.slots, origin, ptr.position, deadzonePx)
                         if (next != activeSlots.toList()) {
                             combo.clear()
                             combo.addAll(next)
@@ -271,7 +272,7 @@ fun PadWidget(
                             dispatchSlots(next)
                         }
                     } else {
-                        val slot = resolveNearestSlot(config.slots, origin, ptr.position, 5f)
+                        val slot = resolveNearestSlot(config.slots, origin, ptr.position, deadzonePx)
                         val added = if (slot != null) {
                             if (isDpad) addDpadSlot(combo, slot)
                             else if (!combo.contains(slot)) combo.add(slot) else false
@@ -440,6 +441,10 @@ fun PadWidget(
 
                 if (isGlide) {
                     drawGlowTrail(center, relativeTrail, if (isDpad) Color(0xFFB0BEC5) else Color(0xFF64B5F6))
+                    // Always shown, so players (and the editor's slider) see how far a slide must go
+                    if (deadzonePx > 0f) {
+                        drawCircle(Color.White.copy(alpha = 0.22f), deadzonePx, center, style = Stroke(1.5.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))))
+                    }
                 }
             }
 
