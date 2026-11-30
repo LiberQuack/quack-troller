@@ -83,6 +83,8 @@ impl HotspotCtl {
         let view = Arc::clone(&self.view);
         view.lock().unwrap().checking = true;
         std::thread::spawn(move || {
+            // The helper reads NetworkManager's cached scan, which can miss nearby 2.4 GHz networks; refresh it
+            let _ = Command::new("nmcli").args(["-t", "device", "wifi", "list", "--rescan", "yes"]).output();
             let report = helper().map(|bin| {
                 Command::new(bin)
                     .args(["check", "--json"])

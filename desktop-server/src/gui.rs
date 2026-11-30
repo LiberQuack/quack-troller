@@ -31,6 +31,8 @@ enum Pending {
     Trying5,
     /// A start chosen from the options: failure shows the error
     Starting,
+    /// Hotspot stopping to start again with these arguments (applying a latency improvement)
+    Restart(Vec<String>),
 }
 
 enum Popup {
@@ -88,7 +90,7 @@ impl DesktopGuiApp {
             five_error: None,
             selected_network: 0,
             upstream_off: false,
-            published: false,
+            published: true,
             page: Page::Network,
             adapters_read: Instant::now(),
         }
@@ -126,7 +128,7 @@ impl DesktopGuiApp {
 
     /// Advances the hotspot flow as background steps finish
     fn drive(&mut self, v: &HotspotView) {
-        match self.pending {
+        match &self.pending {
             Pending::AfterCheck if !v.checking && !v.installing => {
                 self.pending = Pending::None;
                 self.after_check(v);
@@ -149,6 +151,11 @@ impl DesktopGuiApp {
                 self.pending = Pending::None;
                 self.popup = Popup::Error(v.error.clone().unwrap());
                 self.hotspot.clear_error();
+            }
+            Pending::Restart(args) if !self.hotspot.is_active() => {
+                let args = args.clone();
+                self.start(args);
+                self.pending = Pending::Starting;
             }
             _ => {}
         }
@@ -620,8 +627,8 @@ impl DesktopGuiApp {
         ui.horizontal(|ui| {
             ui.add_space((ui.available_width() - 470.0).max(0.0) / 2.0);
             ui.label(RichText::new("Link opens:").color(GREY));
-            ui.radio_value(&mut self.published, false, "this PC's page (works offline)");
             ui.radio_value(&mut self.published, true, "online page (adds gyro & shake)");
+            ui.radio_value(&mut self.published, false, "this PC's page (works offline)");
             self.learn_button(ui, "The online page", LEARN_PUBLISHED);
         });
         ui.add_space(8.0);
@@ -694,28 +701,87 @@ impl DesktopGuiApp {
             up["mode"].as_str().unwrap_or(""),
             up["backend"].as_str().unwrap_or("")
         ));
-        let learn = self.report.as_ref().map(|r| r["learn"].clone()).unwrap_or_default();
-        if up["same_channel"].as_bool() == Some(false) {
-            ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 480.0).max(0.0) / 2.0);
-                ui.label(RichText::new("! The radio alternates between two channels: expect 100+ ms of lag").color(YELLOW));
-                self.learn_button(ui, "Why is there lag?", learn["channel_hop"].as_str().unwrap_or(""));
-            });
-        }
         if let Some(w) = &v.upstream_warning {
             ui.label(RichText::new(format!("! {w}")).color(YELLOW));
         }
-        let bluetooth = self.report.as_ref().and_then(|r| r["bluetooth"].as_array().cloned()).unwrap_or_default();
-        if !bluetooth.is_empty() {
+        if self.published && up["upstream_freq"].is_null() {
+            let note = "This hotspot has no internet: phones that never opened the online page need this PC's page.";
+            ui.label(RichText::new(note).size(11.5).color(YELLOW));
+        }
+        self.lower_lag(ui, v);
+    }
+
+    /// Improvements that still apply to the running hotspot, each one click away. Network changes restart the
+    /// hotspot; phones rejoin by themselves because its name and password stay the same.
+    fn lower_lag(&mut self, ui: &mut egui::Ui, v: &HotspotView) {
+        let up = v.up.clone().unwrap_or_default();
+        let report = self.report.clone().unwrap_or_default();
+        let learn = report["learn"].clone();
+        let networks = report["networks_2g"].as_array().cloned().unwrap_or_default();
+        let bluetooth = report["bluetooth"].as_array().cloned().unwrap_or_default();
+        let hopping = up["same_channel"].as_bool() == Some(false);
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("Lower the lag").size(16.0).strong());
+        ui.add_space(6.0);
+        if !hopping && bluetooth.is_empty() {
+            ui.label(RichText::new("Already at its best: the hotspot shares the laptop's channel and no Bluetooth device is connected.").color(GREEN));
+            return;
+        }
+        // The rows read as one left-aligned block, centered like the rest of the page
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - 640.0).max(0.0) / 2.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(640.0);
+                self.lag_fixes(ui, hopping, &networks, &bluetooth, &learn);
+            });
+        });
+    }
+
+    fn lag_fixes(&mut self, ui: &mut egui::Ui, hopping: bool, networks: &[Value], bluetooth: &[Value], learn: &Value) {
+        if hopping {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("! The radio alternates between two channels: 100+ ms of lag.").color(YELLOW));
+                self.learn_button(ui, "Why is there lag?", learn["channel_hop"].as_str().unwrap_or(""));
+            });
+            for n in networks {
+                let name = n["name"].as_str().unwrap_or("");
+                let uuid = n["uuid"].as_str().unwrap_or("").to_string();
+                ui.horizontal(|ui| {
+                    ui.label(format!("Move the laptop to “{name}” (2.4 GHz, signal {}%): about 15 ms", n["signal"]));
+                    if ui.button("Switch").clicked() {
+                        self.restart_hotspot(vec!["--switch-to".into(), uuid]);
+                    }
+                });
+            }
             ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 480.0).max(0.0) / 2.0);
-                ui.label(RichText::new(format!("! {} Bluetooth device(s) connected: they add lag on 2.4 GHz", bluetooth.len())).color(YELLOW));
+                ui.label("Or turn the laptop's Wi-Fi off while playing (no internet)");
+                if ui.button("Turn off").clicked() {
+                    self.restart_hotspot(vec!["--upstream-off".into()]);
+                }
+                self.learn_button(ui, "Turning the laptop's Wi-Fi off", learn["upstream_off"].as_str().unwrap_or(""));
+            });
+            ui.label(RichText::new("The hotspot restarts; phones rejoin by themselves.").size(11.5).color(GREY));
+            ui.add_space(6.0);
+        }
+        for d in bluetooth {
+            let mac = d["mac"].as_str().unwrap_or("").to_string();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("! Bluetooth “{}” adds lag spikes on 2.4 GHz", d["name"].as_str().unwrap_or(""))).color(YELLOW));
+                if ui.button("Disconnect").clicked() {
+                    let _ = std::process::Command::new("bluetoothctl").args(["disconnect", &mac]).output();
+                    self.hotspot.check();
+                    self.pending = Pending::Refresh;
+                }
                 self.learn_button(ui, "Bluetooth and the hotspot", learn["bluetooth"].as_str().unwrap_or(""));
             });
         }
-        if !self.published {
-            ui.label(RichText::new("Gyro and shake need the online page (choose it above).").size(11.0).color(GREY));
-        }
+    }
+
+    fn restart_hotspot(&mut self, args: Vec<String>) {
+        self.hotspot.stop();
+        self.pending = Pending::Restart(args);
     }
 
     fn players(&mut self, ui: &mut egui::Ui) {
