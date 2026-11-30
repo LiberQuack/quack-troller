@@ -2,6 +2,9 @@ package com.example.btgamepad.web
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -94,17 +97,19 @@ fun main() {
     }
 }
 
-// From the desktop server (http) the page talks to it directly and layouts live there. Served over HTTPS
-// (GitHub Pages) it's Bluetooth mode: Web Bluetooth needs a secure page, and layouts stay in this browser.
+// From the desktop server (http) the page talks to it directly and layouts live there. The published HTTPS copy
+// (GitHub Pages) does the same with ?server=ip:port, otherwise it's Bluetooth mode with layouts kept in this browser.
 private fun createLink(onLayouts: (JsonObject) -> Unit): Pair<PadLink, LayoutStore> {
-    if (window.location.protocol == "https:") {
+    val server = serverParam()
+    if (isPublishedPage() && server == null) {
         val store = object : LayoutStore {
             override fun load(): String? = window.localStorage.getItem(LAYOUTS_KEY)
             override fun save(json: String) = window.localStorage.setItem(LAYOUTS_KEY, json)
         }
         return BleLink() to store
     }
-    val link = ServerLink(onLayouts)
+    server?.let { window.localStorage.setItem(SERVER_KEY, it) }
+    val link = ServerLink(server ?: window.location.host, onLayouts)
     val store = object : LayoutStore {
         override fun load(): String? = null
         override fun save(json: String) = link.sendLayouts(json)
@@ -112,6 +117,16 @@ private fun createLink(onLayouts: (JsonObject) -> Unit): Pair<PadLink, LayoutSto
     return link to store
 }
 
+private fun isPublishedPage(): Boolean = window.location.protocol == "https:"
+
+private fun serverParam(): String? = js("new URLSearchParams(window.location.search).get('server')")
+
+// Switching between Wi-Fi and Bluetooth on the published page is a reload with/without ?server=
+private fun openWithServer(server: String?): Unit = js(
+    "{ const u = new URL(window.location.href); if (server) { u.searchParams.set('server', server); } else { u.searchParams.delete('server'); } window.location.href = u.toString(); }"
+)
+
+private const val SERVER_KEY = "quack-troller-server"
 private const val LAYOUTS_KEY = "quack-troller-layouts"
 
 // The browser build has no font with the arrow/check symbols the widgets use; register a bundled one as fallback
@@ -143,6 +158,7 @@ private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInput
     var isEditMode by remember { mutableStateOf(false) }
     var showLayouts by remember { mutableStateOf(false) }
     var showLatencyHelp by remember { mutableStateOf(false) }
+    var showWifiConnect by remember { mutableStateOf(false) }
 
     if (showLayouts) {
         LayoutManagerDialog(
@@ -175,7 +191,18 @@ private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInput
             problem?.let { Text(it, color = Color(0xFFFF5252), fontSize = 12.sp, maxLines = 2) }
             Box(Modifier.weight(1f))
             HeaderButton("Layout: ${doc.activeLayout().name}") { showLayouts = true }
+            if (isPublishedPage() && link is BleLink) {
+                HeaderButton("Connect over Wi-Fi...") { showWifiConnect = true }
+            }
+            if (isPublishedPage() && link is ServerLink) {
+                HeaderButton("Use Bluetooth") { openWithServer(null) }
+            }
             HeaderButton("Fullscreen") { toggleFullscreen() }
+        }
+
+        if (showWifiConnect) {
+            WifiConnect { showWifiConnect = false }
+            return@Column
         }
 
         if (showLatencyHelp) {
@@ -253,6 +280,42 @@ private fun LatencyHelp(latency: Latency, onClose: () -> Unit) {
             )
         }
         HeaderButton("Close", onClick = onClose)
+    }
+}
+
+// The published page connects to a PC over Wi-Fi once told its address (the desktop app's QR includes it)
+@Composable
+private fun WifiConnect(onClose: () -> Unit) {
+    var address by remember { mutableStateOf(window.localStorage.getItem(SERVER_KEY) ?: "") }
+    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Connect over Wi-Fi", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "Type the address shown in the PC app (like 192.168.1.20:8081). Easier: scan the PC app's QR for the published page.",
+            color = Color.White, fontSize = 13.sp
+        )
+        BasicTextField(
+            value = address,
+            onValueChange = { address = it.trim() },
+            singleLine = true,
+            textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
+            cursorBrush = SolidColor(Color.White),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, Color(0xFF3E4058), RoundedCornerShape(8.dp))
+                .padding(10.dp)
+        )
+        Text(
+            "Chrome will ask to allow access to devices on your local network: tap Allow.",
+            color = Color(0xFFCCCCDD), fontSize = 12.sp
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HeaderButton("Connect", highlighted = address.isNotEmpty()) {
+                if (address.isNotEmpty()) {
+                    openWithServer(address)
+                }
+            }
+            HeaderButton("Cancel", onClick = onClose)
+        }
     }
 }
 

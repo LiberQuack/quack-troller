@@ -48,7 +48,9 @@ impl VirtualGamepad {
         let stick_info = AbsInfo::new(0, -32768, 32767, 16, 128, 0);
         let trigger_info = AbsInfo::new(0, 0, 1023, 0, 0, 0);
         let hat_info = AbsInfo::new(0, -1, 1, 0, 0, 0);
-        let input_id = InputId::new(BusType::BUS_USB, 0x28de, 0x11ff, 1);
+        // Xbox 360 wired pad IDs, the layout xpad uses: Steam, SDL and games map it as a standard controller.
+        // (Valve's own 28de:11ff is ignored by Steam, which hides its virtual pads from itself.)
+        let input_id = InputId::new(BusType::BUS_USB, 0x045e, 0x028e, 0x0110);
 
         // xpad axis layout: sticks on X/Y and RX/RY, LT on Z, RT on RZ
         let device = VirtualDevice::builder()?

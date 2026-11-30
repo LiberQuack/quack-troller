@@ -56,8 +56,8 @@ pub struct DesktopGuiApp {
     five_error: Option<Value>,
     selected_network: usize,
     upstream_off: bool,
-    step: usize,
-    auto_advanced: bool,
+    /// Joystick QR points at the published HTTPS page instead of this PC's own page
+    published: bool,
 }
 
 impl DesktopGuiApp {
@@ -85,8 +85,7 @@ impl DesktopGuiApp {
             five_error: None,
             selected_network: 0,
             upstream_off: false,
-            step: 1,
-            auto_advanced: false,
+            published: false,
         }
     }
 
@@ -100,25 +99,18 @@ impl DesktopGuiApp {
         Some(tex)
     }
 
-    fn lan_url(&self) -> String {
-        format!("http://{}:{}", self.selected_adapter.ip, self.server.port())
-    }
 
     fn begin_hotspot(&mut self) {
         self.hotspot.clear_error();
         self.five_error = None;
         self.upstream_off = false;
         self.selected_network = 0;
-        self.step = 1;
-        self.auto_advanced = false;
         self.hotspot.check();
         self.pending = Pending::AfterCheck;
     }
 
     fn start(&mut self, args: Vec<String>) {
         self.popup = Popup::None;
-        self.step = 1;
-        self.auto_advanced = false;
         self.hotspot.start(args);
     }
 
@@ -226,6 +218,46 @@ fn latency_color(ms: Option<f32>) -> Color32 {
     RED
 }
 
+pub const LEARN_PUBLISHED: &str = "The published page is the same joystick served from GitHub over HTTPS. HTTPS lets phones \
+use motion controls (gyro, shake). The page then connects straight to this PC over the local network: Chrome asks once to \
+allow local network access (tap Allow). Loading it needs internet the first time; the hotspot shares this PC's internet \
+unless its Wi-Fi is disconnected. Best in Chrome on Android.";
+
+/// An on/off switch (pill with a sliding knob, green when on), so it can't be mistaken for a tab
+fn switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
+    let sense = match enabled {
+        true => egui::Sense::click(),
+        false => egui::Sense::hover(),
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(42.0, 24.0), sense);
+    let how_on = ui.ctx().animate_bool_responsive(response.id, on);
+    let mut fill = Color32::from_rgb(70, 70, 90);
+    if on {
+        fill = Color32::from_rgb(0, 160, 90);
+    }
+    let radius = rect.height() / 2.0;
+    ui.painter().rect(rect, radius, fill, egui::Stroke::NONE, egui::StrokeKind::Inside);
+    let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), radius - 3.0, Color32::WHITE);
+    response
+}
+
+/// One connection with its switch and current state; returns true when the switch was clicked
+fn connection_row(ui: &mut egui::Ui, title: &str, state: &str, color: Color32, on: bool, enabled: bool, hint: &str) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let response = switch(ui, on, enabled).on_hover_text(hint);
+        clicked = response.clicked();
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).size(15.0).strong());
+            ui.label(RichText::new(state).size(12.0).color(color));
+        });
+    });
+    ui.add_space(8.0);
+    clicked
+}
+
 impl eframe::App for DesktopGuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -237,21 +269,26 @@ impl eframe::App for DesktopGuiApp {
 
         let v = self.hotspot.view();
         self.drive(&v);
-        if v.up.is_some() && !v.clients.is_empty() && !self.auto_advanced {
-            // First phone joined the Wi-Fi: show where to open the joystick
-            self.step = 2;
-            self.auto_advanced = true;
-        }
+
+        egui::Panel::left("connections").exact_size(270.0).resizable(false).show(ui, |ui| {
+            ui.add_space(10.0);
+            ui.heading(RichText::new("Quack-Troller").size(22.0).strong().color(YELLOW));
+            ui.label(RichText::new("Use your phone as a wireless gamepad").size(12.0).color(BLUE));
+            ui.add_space(16.0);
+            ui.label(RichText::new("CONNECTIONS").size(11.0).color(GREY));
+            ui.add_space(6.0);
+            self.connections(ui, &v);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(RichText::new("PLAYERS").size(11.0).color(GREY));
+            ui.add_space(4.0);
+            self.players(ui);
+        });
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
-                    ui.heading(RichText::new("Quack-Troller").size(24.0).strong().color(YELLOW));
-                    ui.label(RichText::new("Use your phone as a wireless gamepad").size(13.0).color(BLUE));
-                    ui.add_space(8.0);
-                    self.toggles(ui, &v);
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     if let Some(text) = status_line(&v, &self.pending) {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -266,14 +303,11 @@ impl eframe::App for DesktopGuiApp {
                         self.bluetooth_section(ui, &ctx);
                     }
                     if self.server.is_serving() && v.up.is_some() {
-                        self.hotspot_steps(ui, &ctx, &v);
+                        self.hotspot_cards(ui, &ctx, &v);
                     }
                     if self.server.is_serving() && v.up.is_none() && status_line(&v, &self.pending).is_none() {
                         self.same_network(ui, &ctx);
                     }
-                    ui.add_space(10.0);
-                    ui.separator();
-                    self.players(ui);
                 });
             });
         });
@@ -283,52 +317,70 @@ impl eframe::App for DesktopGuiApp {
 }
 
 impl DesktopGuiApp {
-    fn toggles(&mut self, ui: &mut egui::Ui, v: &HotspotView) {
-        ui.horizontal(|ui| {
-            ui.add_space((ui.available_width() - 420.0).max(0.0) / 2.0);
-            let mut serving = self.server.is_serving();
-            if ui.toggle_value(&mut serving, RichText::new("Serve joystick").size(14.0)).changed() {
-                if serving {
-                    let _ = self.server.start();
-                }
-                if !serving {
-                    self.server.stop();
-                }
+    fn connections(&mut self, ui: &mut egui::Ui, v: &HotspotView) {
+        let serving = self.server.is_serving();
+        let mut server_state = ("Off: phones can't open the joystick".to_string(), GREY);
+        if serving {
+            server_state = (format!("On · port {}", self.server.port()), GREEN);
+        }
+        if let Some(e) = self.server.error.lock().unwrap().clone().filter(|_| !serving) {
+            server_state = (e, RED);
+        }
+        if connection_row(ui, "Joystick server", &server_state.0, server_state.1, serving, true, "Serves the controller page to phones") {
+            if serving {
+                self.server.stop();
             }
-            let busy = v.checking || v.installing || v.starting || v.stopping;
-            let mut on = self.hotspot.is_active() || busy;
-            let toggle = ui.add_enabled(!busy, egui::Button::selectable(on, RichText::new("Hotspot").size(14.0)));
-            if toggle.clicked() {
-                on = !on;
-                if on {
-                    self.begin_hotspot();
-                }
-                if !on {
-                    self.hotspot.stop();
-                }
+            if !serving {
+                let _ = self.server.start();
             }
-            toggle.on_hover_text("Create a Wi-Fi network from this PC that phones join directly");
-            let bt = self.ble.status();
-            let bt_toggle = ui.add_enabled(!bt.starting, egui::Button::selectable(bt.on || bt.starting, RichText::new("Bluetooth").size(14.0)));
-            if bt_toggle.clicked() {
-                if bt.on {
-                    self.ble.stop();
-                }
-                if !bt.on {
-                    self.ble.start();
-                }
+        }
+
+        let busy = v.checking || v.installing || v.starting || v.stopping;
+        let hotspot_on = self.hotspot.is_active() || busy;
+        let mut hotspot_state = ("Off".to_string(), GREY);
+        if busy {
+            hotspot_state = ("Working...".to_string(), BLUE);
+        }
+        if let Some(up) = &v.up {
+            hotspot_state = (format!("On · {} · channel {}", up["ssid"].as_str().unwrap_or(""), up["channel"]), GREEN);
+        }
+        if connection_row(ui, "Wi-Fi hotspot", &hotspot_state.0, hotspot_state.1, hotspot_on, !busy, "A Wi-Fi network from this PC that phones join directly") {
+            if hotspot_on {
+                self.hotspot.stop();
             }
-            bt_toggle.on_hover_text("Phones connect over Bluetooth from the published joystick page (no Wi-Fi needed)");
-        });
+            if !hotspot_on {
+                self.begin_hotspot();
+            }
+        }
+
+        let bt = self.ble.status();
+        let mut bt_state = ("Off".to_string(), GREY);
+        if bt.starting {
+            bt_state = ("Starting...".to_string(), BLUE);
+        }
+        if bt.on {
+            bt_state = ("On · phones can connect".to_string(), GREEN);
+        }
+        if bt.error.is_some() {
+            bt_state = ("Couldn't start (see details)".to_string(), RED);
+        }
+        if connection_row(ui, "Bluetooth", &bt_state.0, bt_state.1, bt.on || bt.starting, !bt.starting, "Phones connect over Bluetooth from the published page (no Wi-Fi needed)") {
+            if bt.on {
+                self.ble.stop();
+            }
+            if !bt.on {
+                self.ble.start();
+            }
+        }
     }
 
     fn server_off(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(20.0);
+        ui.add_space(30.0);
         ui.label(RichText::new("The joystick server is off").size(16.0).color(GREY));
-        ui.label("Turn on “Serve joystick” so phones can open the controller page.");
+        ui.label("Turn on “Joystick server” so phones can open the controller page.");
         if let Some(e) = self.server.error.lock().unwrap().clone() {
             ui.label(RichText::new(e).color(RED));
-            ui.label("Another program (or another Quack-Troller) may be using this port. Close it or start with --port <other>.");
+            ui.label("Another program is using these ports. Close it, or start with --port <other>.");
         }
     }
 
@@ -337,55 +389,66 @@ impl DesktopGuiApp {
         egui::Frame::canvas(ui.style())
             .fill(Color32::WHITE)
             .corner_radius(12.0)
-            .inner_margin(egui::Margin::same(12))
+            .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.image(egui::load::SizedTexture::new(tex.id(), egui::vec2(220.0, 220.0)));
+                ui.image(egui::load::SizedTexture::new(tex.id(), egui::vec2(210.0, 210.0)));
             });
     }
 
     fn url_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, url: &str) {
-        egui::Frame::group(ui.style())
-            .fill(CARD)
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(14, 8))
-            .show(ui, |ui| {
-                ui.label(RichText::new(url).size(17.0).monospace().strong().color(GREEN));
-            });
+        ui.label(RichText::new(url).size(14.0).monospace().strong().color(GREEN));
         let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         let copy_label = match copied {
             true => "Copied!",
-            false => "Copy Link",
+            false => "Copy link",
         };
-        ui.columns(2, |cols| {
-            cols[0].with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.button(copy_label).clicked() {
-                    ctx.copy_text(url.to_string());
-                    self.copied_at = Some(Instant::now());
-                }
-            });
-            cols[1].with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                if ui.button("Open in Browser").clicked() {
-                    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-                }
-            });
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - 200.0).max(0.0) / 2.0);
+            if ui.button(copy_label).clicked() {
+                ctx.copy_text(url.to_string());
+                self.copied_at = Some(Instant::now());
+            }
+            if ui.button("Open in browser").clicked() {
+                let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+            }
+        });
+    }
+
+    /// Joystick address on `host`: this PC's own page, or the published HTTPS page pointed at this PC
+    fn joystick_url(&self, host: &str) -> String {
+        let port = self.server.port();
+        match self.published {
+            true => format!("{PAGE_URL}?server={host}:{port}"),
+            false => format!("http://{host}:{port}"),
+        }
+    }
+
+    fn page_choice(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - 330.0).max(0.0) / 2.0);
+            ui.radio_value(&mut self.published, false, "This PC's page");
+            ui.radio_value(&mut self.published, true, "Published page (HTTPS)");
+            self.learn_button(ui, "The published page", LEARN_PUBLISHED);
         });
     }
 
     fn same_network(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let url = self.lan_url();
-        self.qr_card(ui, ctx, &url);
+        ui.label(RichText::new("Phones on the same Wi-Fi as this PC").size(17.0).strong());
         ui.add_space(6.0);
-        ui.label(RichText::new("Phones on the same Wi-Fi: scan with the camera or type").size(13.0).color(GREY));
+        self.page_choice(ui);
+        let url = self.joystick_url(&self.selected_adapter.ip.to_string());
+        self.qr_card(ui, ctx, &url);
+        ui.add_space(4.0);
         self.url_box(ui, ctx, &url);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space((ui.available_width() - 330.0).max(0.0) / 2.0);
             ui.label(RichText::new("Page doesn't load on the phone?").size(12.0).color(GREY));
             self.learn_button(ui, "Phones on the same network", LEARN_SAME_NETWORK);
         });
-        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space((ui.available_width() - 330.0).max(0.0) / 2.0);
-            ui.label(RichText::new("Network adapter:").size(12.0).strong());
+            ui.label(RichText::new("Network adapter:").size(12.0));
             let current = format!("{} ({})", self.selected_adapter.name, self.selected_adapter.ip);
             egui::ComboBox::from_id_salt("adapter_selector").selected_text(current).show_ui(ui, |ui| {
                 for adapter in self.all_adapters.clone() {
@@ -401,35 +464,32 @@ impl DesktopGuiApp {
         });
     }
 
-    fn hotspot_steps(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, v: &HotspotView) {
+    /// Both steps at once: phones can scan the Wi-Fi code and then the joystick code without waiting
+    fn hotspot_cards(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, v: &HotspotView) {
         let up = v.up.clone().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.add_space((ui.available_width() - 300.0).max(0.0) / 2.0);
-            ui.selectable_value(&mut self.step, 1, RichText::new("1. Join the Wi-Fi").size(14.0));
-            ui.selectable_value(&mut self.step, 2, RichText::new("2. Open the joystick").size(14.0));
+        let wifi = up["wifi_qr"].as_str().unwrap_or("").to_string();
+        let url = self.joystick_url(up["gateway"].as_str().unwrap_or(""));
+        ui.columns(2, |cols| {
+            cols[0].vertical_centered(|ui| {
+                ui.label(RichText::new("1. Join the Wi-Fi").size(17.0).strong());
+                ui.add_space(26.0);
+                self.qr_card(ui, ctx, &wifi);
+                ui.label(RichText::new(format!("Wi-Fi: {}", up["ssid"].as_str().unwrap_or(""))).size(14.0).strong());
+                ui.label(RichText::new(format!("Password: {}", up["password"].as_str().unwrap_or(""))).size(14.0).monospace());
+                let joined = match v.clients.len() {
+                    0 => ("Waiting for a phone to join...".to_string(), BLUE),
+                    n => (format!("{n} phone(s) joined"), GREEN),
+                };
+                ui.label(RichText::new(joined.0).color(joined.1));
+            });
+            cols[1].vertical_centered(|ui| {
+                ui.label(RichText::new("2. Open the joystick").size(17.0).strong());
+                self.page_choice(ui);
+                self.qr_card(ui, ctx, &url);
+                self.url_box(ui, ctx, &url);
+            });
         });
-        ui.add_space(6.0);
-        if self.step == 1 {
-            let wifi = up["wifi_qr"].as_str().unwrap_or("").to_string();
-            self.qr_card(ui, ctx, &wifi);
-            ui.add_space(4.0);
-            ui.label(RichText::new("Scan with the phone camera to join").size(13.0).color(GREY));
-            ui.label(RichText::new(format!("Wi-Fi: {}", up["ssid"].as_str().unwrap_or(""))).size(15.0).strong());
-            ui.label(RichText::new(format!("Password: {}", up["password"].as_str().unwrap_or(""))).size(15.0).monospace());
-            let waiting = match v.clients.is_empty() {
-                true => "Waiting for a phone to join...".to_string(),
-                false => format!("{} phone(s) joined: go to step 2", v.clients.len()),
-            };
-            ui.label(RichText::new(waiting).color(BLUE));
-        }
-        if self.step == 2 {
-            let url = format!("http://{}:{}", up["gateway"].as_str().unwrap_or(""), self.server.port());
-            self.qr_card(ui, ctx, &url);
-            ui.add_space(4.0);
-            ui.label(RichText::new("On a phone connected to the hotspot, scan or type").size(13.0).color(GREY));
-            self.url_box(ui, ctx, &url);
-        }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.label(
             RichText::new(format!(
                 "Channel {} · {} · {}",
@@ -443,6 +503,7 @@ impl DesktopGuiApp {
         let learn = self.report.as_ref().map(|r| r["learn"].clone()).unwrap_or_default();
         if up["same_channel"].as_bool() == Some(false) {
             ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 480.0).max(0.0) / 2.0);
                 ui.label(RichText::new("! The radio alternates between two channels: expect 100+ ms of lag").color(YELLOW));
                 self.learn_button(ui, "Why is there lag?", learn["channel_hop"].as_str().unwrap_or(""));
             });
@@ -453,31 +514,38 @@ impl DesktopGuiApp {
         let bluetooth = self.report.as_ref().and_then(|r| r["bluetooth"].as_array().cloned()).unwrap_or_default();
         if !bluetooth.is_empty() {
             ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 480.0).max(0.0) / 2.0);
                 ui.label(RichText::new(format!("! {} Bluetooth device(s) connected: they add lag on 2.4 GHz", bluetooth.len())).color(YELLOW));
                 self.learn_button(ui, "Bluetooth and the hotspot", learn["bluetooth"].as_str().unwrap_or(""));
             });
         }
-        ui.label(RichText::new("Motion controls (gyro, shake) need the HTTPS page; everything else works here.").size(11.0).color(GREY));
+        if !self.published {
+            ui.label(RichText::new("Motion controls (gyro, shake) need the published HTTPS page.").size(11.0).color(GREY));
+        }
     }
 
     fn bluetooth_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let bt = self.ble.status();
         if let Some(e) = bt.error {
+            ui.label(RichText::new("Bluetooth").size(17.0).strong());
             ui.label(RichText::new(e).color(RED));
-            ui.add_space(6.0);
+            ui.add_space(10.0);
+            ui.separator();
             return;
         }
-        ui.label(RichText::new("Bluetooth mode").size(16.0).strong().color(BLUE));
+        ui.label(RichText::new("Bluetooth").size(17.0).strong());
+        ui.add_space(6.0);
         self.qr_card(ui, ctx, PAGE_URL);
         ui.label(RichText::new(format!("1. Open {PAGE_URL}")).size(13.0));
-        ui.label(RichText::new("2. Tap “Connect to PC”   3. Pick “Quack-Troller”").size(13.0));
+        ui.label(RichText::new("2. Tap “Connect to PC”   3. Pick this PC").size(13.0));
         ui.horizontal(|ui| {
-            ui.add_space((ui.available_width() - 330.0).max(0.0) / 2.0);
+            ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
             ui.label(RichText::new("Chrome or Edge on Android").size(12.0).color(GREY));
             self.learn_button(ui, "Bluetooth mode", LEARN_BLUETOOTH_MODE);
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.separator();
+        ui.add_space(6.0);
     }
 
     fn players(&mut self, ui: &mut egui::Ui) {
@@ -486,18 +554,16 @@ impl DesktopGuiApp {
             Err(_) => return,
         };
         if players.is_empty() {
-            ui.label(RichText::new("No players connected").size(12.0).color(GREY));
+            ui.label(RichText::new("No players yet").size(13.0).color(GREY));
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space((ui.available_width() - 110.0 * players.len() as f32).max(0.0) / 2.0);
-            for (slot, ms, transport) in &players {
-                let text = format!("P{slot} · {} · {transport}", ms.map_or("–".into(), |m| format!("{m:.0} ms")));
-                ui.label(RichText::new(text).size(13.0).strong().color(latency_color(*ms)));
-            }
-        });
+        for (slot, ms, transport) in &players {
+            let text = format!("P{slot} · {} · {transport}", ms.map_or("–".into(), |m| format!("{m:.0} ms")));
+            ui.label(RichText::new(text).size(14.0).strong().color(latency_color(*ms)));
+        }
         if players.iter().any(|(_, ms, _)| ms.is_some_and(|m| m >= 60.0)) {
-            ui.label(RichText::new("Some players lag: Bluetooth devices, distance, or a hotspot alternating channels are the usual causes.").size(11.0).color(GREY));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Lagging? Bluetooth devices, distance, or a hotspot alternating channels are the usual causes.").size(11.0).color(GREY));
         }
     }
 
@@ -750,8 +816,8 @@ pub fn run_desktop_gui(
 ) -> Result<(), eframe::Error> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 900.0])
-            .with_min_inner_size([420.0, 560.0])
+            .with_inner_size([1000.0, 780.0])
+            .with_min_inner_size([780.0, 560.0])
             .with_title("Quack-Troller"),
         ..Default::default()
     };

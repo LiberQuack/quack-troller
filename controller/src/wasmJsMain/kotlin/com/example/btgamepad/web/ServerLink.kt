@@ -36,7 +36,8 @@ private const val LATENCY_REPORT_MS = 1000
 
 // WebSocket to the desktop server for layouts and signaling; inputs go over a WebRTC data channel
 // when it opens, the WebSocket otherwise
-class ServerLink(private val onLayouts: (JsonObject) -> Unit) : PadLink {
+/** [host] is "ip:port" of the desktop server: the page's own origin, or the PC named by the published page's ?server= */
+class ServerLink(private val host: String, private val onLayouts: (JsonObject) -> Unit) : PadLink {
     override val status = mutableStateOf(LinkStatus.CONNECTING)
     override val slotLabel = mutableStateOf("")
     override val latency = mutableStateOf(Latency(null, "WebSocket"))
@@ -56,9 +57,17 @@ class ServerLink(private val onLayouts: (JsonObject) -> Unit) : PadLink {
 
     override fun connect() {
         status.value = LinkStatus.CONNECTING
-        val proto = if (window.location.protocol == "https:") "wss:" else "ws:"
-        val ws = WebSocket("$proto//${window.location.host}/ws")
+        // The desktop server speaks plain ws://; from the HTTPS published page Chrome allows that to a
+        // local IP once the user grants "local network access"
+        var proto = "ws:"
+        if (window.location.protocol == "https:" && host == window.location.host) {
+            proto = "wss:"
+        }
+        val ws = WebSocket("$proto//$host/ws")
+        var opened = false
         ws.onopen = {
+            opened = true
+            problem.value = null
             status.value = LinkStatus.CONNECTED
             rtc.start()
             lastReport?.let(::sendBytes)
@@ -67,6 +76,10 @@ class ServerLink(private val onLayouts: (JsonObject) -> Unit) : PadLink {
         ws.onclose = {
             status.value = LinkStatus.DISCONNECTED
             rtc.close()
+            if (!opened && host != window.location.host) {
+                problem.value = "Can't reach the PC at $host. Check the phone is on the PC's network, the PC app is on, " +
+                    "and Chrome may access the local network (lock icon > Site settings > Local network access)."
+            }
             window.setTimeout({ connect(); null }, 1500)
         }
         socket = ws
