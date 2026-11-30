@@ -1,5 +1,6 @@
 package com.example.btgamepad.web
 
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.browser.window
 import kotlinx.serialization.json.Json
@@ -14,18 +15,33 @@ import org.w3c.dom.WebSocket
 
 enum class LinkStatus { CONNECTING, CONNECTED, DISCONNECTED }
 
-/** Round trip to the desktop and the transport carrying the inputs ("WebRTC" or "WebSocket") */
+/** Round trip to the desktop and the transport carrying the inputs ("WebRTC", "WebSocket" or "Bluetooth") */
 data class Latency(val ms: Double?, val transport: String)
+
+/** How the page reaches the PC: the desktop server (Wi-Fi) or Bluetooth */
+interface PadLink {
+    val status: MutableState<LinkStatus>
+    val slotLabel: MutableState<String>
+    val latency: MutableState<Latency>
+    /** Something the player has to fix, shown in the header */
+    val problem: MutableState<String?>
+    /** Label of the button that starts connecting, when that needs a tap; null when it connects by itself */
+    val connectLabel: String?
+    fun connect()
+    fun sendReport(report: ByteArray)
+}
 
 private const val HEARTBEAT_MS = 20
 private const val LATENCY_REPORT_MS = 1000
 
 // WebSocket to the desktop server for layouts and signaling; inputs go over a WebRTC data channel
 // when it opens, the WebSocket otherwise
-class ServerLink(private val onLayouts: (JsonObject) -> Unit) {
-    val status = mutableStateOf(LinkStatus.CONNECTING)
-    val slotLabel = mutableStateOf("")
-    val latency = mutableStateOf(Latency(null, "WebSocket"))
+class ServerLink(private val onLayouts: (JsonObject) -> Unit) : PadLink {
+    override val status = mutableStateOf(LinkStatus.CONNECTING)
+    override val slotLabel = mutableStateOf("")
+    override val latency = mutableStateOf(Latency(null, "WebSocket"))
+    override val problem = mutableStateOf<String?>(null)
+    override val connectLabel: String? = null
     private var socket: WebSocket? = null
     private var lastReport: Int8Array? = null
     private var wsRttMs: Double? = null
@@ -38,7 +54,7 @@ class ServerLink(private val onLayouts: (JsonObject) -> Unit) {
         window.setInterval({ reportLatency(); null }, LATENCY_REPORT_MS)
     }
 
-    fun connect() {
+    override fun connect() {
         status.value = LinkStatus.CONNECTING
         val proto = if (window.location.protocol == "https:") "wss:" else "ws:"
         val ws = WebSocket("$proto//${window.location.host}/ws")
@@ -56,7 +72,7 @@ class ServerLink(private val onLayouts: (JsonObject) -> Unit) {
         socket = ws
     }
 
-    fun sendReport(report: ByteArray) {
+    override fun sendReport(report: ByteArray) {
         val bytes = Int8Array(report.size)
         report.forEachIndexed { i, b -> bytes[i] = b }
         lastReport = bytes

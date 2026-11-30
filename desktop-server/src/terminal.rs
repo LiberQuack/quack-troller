@@ -1,3 +1,4 @@
+use crate::ble::{BleHost, PAGE_URL};
 use crate::hotspot::{HotspotCtl, HotspotView};
 use crate::network::NetworkAdapter;
 use crate::qr::render_terminal_qr;
@@ -13,10 +14,10 @@ isolate Wi-Fi clients from each other (common on guest, hotel and mesh networks)
 hotspot in that case.";
 
 fn help() {
-    println!("\n  Commands: [h] hotspot on/off   [s] serving on/off   [p] players   [q] quit\n");
+    println!("\n  Commands: [h] hotspot on/off   [b] Bluetooth on/off   [s] serving on/off   [p] players   [q] quit\n");
 }
 
-pub fn run(state: Arc<AppState>, server: Arc<ServerControl>, hotspot: HotspotCtl, lan: NetworkAdapter) {
+pub fn run(state: Arc<AppState>, server: Arc<ServerControl>, hotspot: HotspotCtl, ble: Arc<BleHost>, lan: NetworkAdapter) {
     let lines = stdin_lines();
     help();
     let mut shown = Shown::default();
@@ -33,15 +34,16 @@ pub fn run(state: Arc<AppState>, server: Arc<ServerControl>, hotspot: HotspotCtl
             "q" => return,
             "s" => toggle_serving(&server, &lan),
             "p" => print_players(&state),
+            "b" => toggle_bluetooth(&ble),
             "h" if hotspot.is_active() => {
                 println!("  Stopping the hotspot and restoring the laptop's Wi-Fi...");
                 hotspot.stop();
                 wait(&hotspot, |v| v.up.is_none() && !v.stopping, 60);
-                println!("  Hotspot off. Phones on {} can use http://{}:{}", lan.name, lan.ip, server.port);
+                println!("  Hotspot off. Phones on {} can use http://{}:{}", lan.name, lan.ip, server.port());
             }
             "h" => {
                 shown = Shown::default();
-                hotspot_flow(&hotspot, &server, &lines);
+                hotspot_flow(&hotspot, &server, &ble, &lines);
             }
             "" => {}
             _ => help(),
@@ -77,6 +79,32 @@ fn wait(hotspot: &HotspotCtl, done: impl Fn(&HotspotView) -> bool, secs: u64) ->
     }
 }
 
+pub const LEARN_BLUETOOTH_MODE: &str = "No Wi-Fi needed: each phone connects to this PC over Bluetooth from the \
+joystick page published online (it needs HTTPS for Web Bluetooth, and once loaded works without internet). Works in \
+Chrome or Edge on Android; iPhone browsers and Firefox don't support Web Bluetooth. Expect a 50-60 ms round trip \
+shown on the phone (Android's Bluetooth timing): playable, but Wi-Fi on the same channel is faster.";
+
+fn toggle_bluetooth(ble: &Arc<BleHost>) {
+    if ble.status().on {
+        ble.stop();
+        println!("  Bluetooth mode off (Bluetooth players disconnected).");
+        return;
+    }
+    ble.start();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while ble.status().starting && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if let Some(e) = ble.status().error {
+        println!("  ! {e}");
+        return;
+    }
+    println!("\n  Bluetooth mode on. On each phone (Chrome on Android):\n");
+    println!("{}", render_terminal_qr(PAGE_URL));
+    println!("  1. Open {PAGE_URL}\n  2. Tap “Connect to PC”\n  3. Pick “Quack-Troller”");
+    print_learn(LEARN_BLUETOOTH_MODE);
+}
+
 fn toggle_serving(server: &ServerControl, lan: &NetworkAdapter) {
     if server.is_serving() {
         server.stop();
@@ -84,7 +112,7 @@ fn toggle_serving(server: &ServerControl, lan: &NetworkAdapter) {
         return;
     }
     match server.start() {
-        Ok(()) => println!("  Serving the joystick at http://{}:{}", lan.ip, server.port),
+        Ok(()) => println!("  Serving the joystick at http://{}:{}", lan.ip, server.port()),
         Err(e) => println!("  ! {e}"),
     }
 }
@@ -134,13 +162,13 @@ fn follow_hotspot(hotspot: &HotspotCtl, server: &ServerControl, shown: &mut Show
         return;
     }
     shown.joystick = true;
-    let url = format!("http://{}:{}", up["gateway"].as_str().unwrap_or(""), server.port);
+    let url = format!("http://{}:{}", up["gateway"].as_str().unwrap_or(""), server.port());
     println!("\n  A phone joined the hotspot. Step 2: open the joystick\n");
     println!("{}", render_terminal_qr(&url));
-    println!("  {url}  (or http://joy.home.arpa:{})", server.port);
+    println!("  {url}  (or http://joy.home.arpa:{})", server.port());
 }
 
-fn hotspot_flow(hotspot: &HotspotCtl, server: &ServerControl, lines: &Receiver<String>) {
+fn hotspot_flow(hotspot: &HotspotCtl, server: &ServerControl, ble: &Arc<BleHost>, lines: &Receiver<String>) {
     println!("  Checking what this PC's Wi-Fi can do...");
     hotspot.clear_error();
     hotspot.check();
@@ -196,7 +224,7 @@ fn hotspot_flow(hotspot: &HotspotCtl, server: &ServerControl, lines: &Receiver<S
         println!("  A 5 GHz hotspot isn't possible: {}", five["message"].as_str().unwrap_or(""));
         print_learn(five["learn_more"].as_str().unwrap_or(""));
     }
-    options_menu(hotspot, server, lines, &report);
+    options_menu(hotspot, server, ble, lines, &report);
 }
 
 fn if_error(level: &str) -> &'static str {
@@ -217,7 +245,7 @@ fn issue_learn<'a>(report: &'a Value, id: &str) -> &'a str {
 }
 
 /// The fallback choices when 5 GHz can't be used; mirrors the GUI's popup
-fn options_menu(hotspot: &HotspotCtl, server: &ServerControl, lines: &Receiver<String>, report: &Value) {
+fn options_menu(hotspot: &HotspotCtl, server: &ServerControl, ble: &Arc<BleHost>, lines: &Receiver<String>, report: &Value) {
     let two = &report["two_ghz"];
     let same_channel = two["same_channel"].as_bool() == Some(true);
     let mut choices: Vec<(String, Vec<String>)> = Vec::new();
@@ -245,8 +273,12 @@ fn options_menu(hotspot: &HotspotCtl, server: &ServerControl, lines: &Receiver<S
             println!("   {}) {label}", i + 1);
         }
         println!("   {}) Use the same Wi-Fi network instead (no hotspot)", choices.len() + 1);
-        println!("   ?) Explain the options      Enter) cancel");
+        println!("   b) Use Bluetooth instead (no Wi-Fi; Chrome on Android)\n   ?) Explain the options      Enter) cancel");
         let answer = ask(lines, "  Choice:");
+        if answer == "b" {
+            toggle_bluetooth(ble);
+            return;
+        }
         if answer == "?" {
             let learn = &report["learn"];
             for key in ["switch", "channel_hop", "upstream_off", "bluetooth"] {
@@ -287,7 +319,7 @@ fn start(hotspot: &HotspotCtl, server: &ServerControl, args: Vec<String>) -> boo
     println!("\n  Hotspot on. Step 1: join the Wi-Fi\n");
     println!("{}", render_terminal_qr(up["wifi_qr"].as_str().unwrap_or("")));
     println!("  Wi-Fi: {ssid}   Password: {}", up["password"].as_str().unwrap_or(""));
-    println!("  Channel {} ({}), joystick at http://{}:{}", up["channel"], up["mode"].as_str().unwrap_or(""), up["gateway"].as_str().unwrap_or(""), server.port);
+    println!("  Channel {} ({}), joystick at http://{}:{}", up["channel"], up["mode"].as_str().unwrap_or(""), up["gateway"].as_str().unwrap_or(""), server.port());
     if up["same_channel"].as_bool() == Some(false) {
         println!("  ! The radio alternates between two channels: expect 100+ ms of lag.");
     }

@@ -1,8 +1,9 @@
+use crate::ble::{BleHost, PAGE_URL};
 use crate::hotspot::{HotspotCtl, HotspotView};
 use crate::network::NetworkAdapter;
 use crate::qr::generate_qr_color_image;
 use crate::server::ServerControl;
-use crate::terminal::LEARN_SAME_NETWORK;
+use crate::terminal::{LEARN_BLUETOOTH_MODE, LEARN_SAME_NETWORK};
 use crate::AppState;
 use eframe::egui::{self, Color32, RichText};
 use serde_json::Value;
@@ -42,6 +43,7 @@ pub struct DesktopGuiApp {
     state: Arc<AppState>,
     server: Arc<ServerControl>,
     hotspot: HotspotCtl,
+    ble: Arc<BleHost>,
     selected_adapter: NetworkAdapter,
     all_adapters: Vec<NetworkAdapter>,
     qr_cache: HashMap<String, egui::TextureHandle>,
@@ -63,6 +65,7 @@ impl DesktopGuiApp {
         state: Arc<AppState>,
         server: Arc<ServerControl>,
         hotspot: HotspotCtl,
+        ble: Arc<BleHost>,
         primary_adapter: NetworkAdapter,
         all_adapters: Vec<NetworkAdapter>,
     ) -> Self {
@@ -70,6 +73,7 @@ impl DesktopGuiApp {
             state,
             server,
             hotspot,
+            ble,
             selected_adapter: primary_adapter,
             all_adapters,
             qr_cache: HashMap::new(),
@@ -97,7 +101,7 @@ impl DesktopGuiApp {
     }
 
     fn lan_url(&self) -> String {
-        format!("http://{}:{}", self.selected_adapter.ip, self.server.port)
+        format!("http://{}:{}", self.selected_adapter.ip, self.server.port())
     }
 
     fn begin_hotspot(&mut self) {
@@ -258,6 +262,9 @@ impl eframe::App for DesktopGuiApp {
                     if !self.server.is_serving() {
                         self.server_off(ui);
                     }
+                    if self.ble.status().on || self.ble.status().error.is_some() {
+                        self.bluetooth_section(ui, &ctx);
+                    }
                     if self.server.is_serving() && v.up.is_some() {
                         self.hotspot_steps(ui, &ctx, &v);
                     }
@@ -278,7 +285,7 @@ impl eframe::App for DesktopGuiApp {
 impl DesktopGuiApp {
     fn toggles(&mut self, ui: &mut egui::Ui, v: &HotspotView) {
         ui.horizontal(|ui| {
-            ui.add_space((ui.available_width() - 330.0).max(0.0) / 2.0);
+            ui.add_space((ui.available_width() - 420.0).max(0.0) / 2.0);
             let mut serving = self.server.is_serving();
             if ui.toggle_value(&mut serving, RichText::new("Serve joystick").size(14.0)).changed() {
                 if serving {
@@ -301,6 +308,17 @@ impl DesktopGuiApp {
                 }
             }
             toggle.on_hover_text("Create a Wi-Fi network from this PC that phones join directly");
+            let bt = self.ble.status();
+            let bt_toggle = ui.add_enabled(!bt.starting, egui::Button::selectable(bt.on || bt.starting, RichText::new("Bluetooth").size(14.0)));
+            if bt_toggle.clicked() {
+                if bt.on {
+                    self.ble.stop();
+                }
+                if !bt.on {
+                    self.ble.start();
+                }
+            }
+            bt_toggle.on_hover_text("Phones connect over Bluetooth from the published joystick page (no Wi-Fi needed)");
         });
     }
 
@@ -405,7 +423,7 @@ impl DesktopGuiApp {
             ui.label(RichText::new(waiting).color(BLUE));
         }
         if self.step == 2 {
-            let url = format!("http://{}:{}", up["gateway"].as_str().unwrap_or(""), self.server.port);
+            let url = format!("http://{}:{}", up["gateway"].as_str().unwrap_or(""), self.server.port());
             self.qr_card(ui, ctx, &url);
             ui.add_space(4.0);
             ui.label(RichText::new("On a phone connected to the hotspot, scan or type").size(13.0).color(GREY));
@@ -440,6 +458,26 @@ impl DesktopGuiApp {
             });
         }
         ui.label(RichText::new("Motion controls (gyro, shake) need the HTTPS page; everything else works here.").size(11.0).color(GREY));
+    }
+
+    fn bluetooth_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let bt = self.ble.status();
+        if let Some(e) = bt.error {
+            ui.label(RichText::new(e).color(RED));
+            ui.add_space(6.0);
+            return;
+        }
+        ui.label(RichText::new("Bluetooth mode").size(16.0).strong().color(BLUE));
+        self.qr_card(ui, ctx, PAGE_URL);
+        ui.label(RichText::new(format!("1. Open {PAGE_URL}")).size(13.0));
+        ui.label(RichText::new("2. Tap “Connect to PC”   3. Pick “Quack-Troller”").size(13.0));
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - 330.0).max(0.0) / 2.0);
+            ui.label(RichText::new("Chrome or Edge on Android").size(12.0).color(GREY));
+            self.learn_button(ui, "Bluetooth mode", LEARN_BLUETOOTH_MODE);
+        });
+        ui.add_space(8.0);
+        ui.separator();
     }
 
     fn players(&mut self, ui: &mut egui::Ui) {
@@ -561,7 +599,7 @@ impl DesktopGuiApp {
             .default_width(460.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().min_scrolled_height(ctx.content_rect().height() - 100.0).show(ui, |ui| {
                     if let Some(five) = self.five_error.clone() {
                         ui.label(RichText::new("A 5 GHz hotspot isn't available on this PC").strong().color(YELLOW));
                         ui.horizontal_wrapped(|ui| {
@@ -615,10 +653,17 @@ impl DesktopGuiApp {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("2.4 GHz hotspot anyway").strong());
                         let hop = two["ok"].as_bool() == Some(true) && !same_channel;
+                        // Always one line here, so ticking the checkbox below doesn't move the Start button
                         if hop && !self.upstream_off {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("! The radio will alternate between two channels: expect 100+ ms of lag.").color(YELLOW));
+                                ui.label(RichText::new("! Radio alternates two channels: 100+ ms of lag.").color(YELLOW));
                                 self.learn_button(ui, "Why is there lag?", learn["channel_hop"].as_str().unwrap_or(""));
+                            });
+                        }
+                        if hop && self.upstream_off {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Low lag: laptop Wi-Fi off while playing (no internet).").color(GREEN));
+                                self.learn_button(ui, "Disconnecting the laptop's Wi-Fi", learn["upstream_off"].as_str().unwrap_or(""));
                             });
                         }
                         let must_disconnect = two["ok"].as_bool() != Some(true);
@@ -653,7 +698,22 @@ impl DesktopGuiApp {
                     });
                     ui.add_space(6.0);
 
-                    // C/D: no hotspot
+                    // C: Bluetooth
+                    egui::Frame::group(ui.style()).fill(CARD).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Bluetooth instead (no hotspot)").strong());
+                        ui.label("Phones connect over Bluetooth from the published joystick page. Chrome or Edge on Android only.");
+                        ui.horizontal(|ui| {
+                            if ui.button("Use Bluetooth").clicked() {
+                                self.ble.start();
+                                next = Popup::None;
+                            }
+                            self.learn_button(ui, "Bluetooth mode", LEARN_BLUETOOTH_MODE);
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    // D: no hotspot
                     egui::Frame::group(ui.style()).fill(CARD).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("Use the same Wi-Fi network (no hotspot)").strong());
@@ -684,12 +744,13 @@ pub fn run_desktop_gui(
     state: Arc<AppState>,
     server: Arc<ServerControl>,
     hotspot: HotspotCtl,
+    ble: Arc<BleHost>,
     primary_adapter: NetworkAdapter,
     all_adapters: Vec<NetworkAdapter>,
 ) -> Result<(), eframe::Error> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 720.0])
+            .with_inner_size([520.0, 900.0])
             .with_min_inner_size([420.0, 560.0])
             .with_title("Quack-Troller"),
         ..Default::default()
@@ -697,6 +758,6 @@ pub fn run_desktop_gui(
     eframe::run_native(
         "Quack-Troller",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(DesktopGuiApp::new(state, server, hotspot, primary_adapter, all_adapters)))),
+        Box::new(move |_cc| Ok(Box::new(DesktopGuiApp::new(state, server, hotspot, ble, primary_adapter, all_adapters)))),
     )
 }

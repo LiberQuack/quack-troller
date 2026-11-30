@@ -1,3 +1,4 @@
+mod ble;
 mod gui;
 mod hotspot;
 mod layouts;
@@ -271,9 +272,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.interface.as_deref(),
     );
 
-    let client_url = format!("http://{}:{}", network_selection.primary.ip, cli.port);
-    let terminal_qr = qr::render_terminal_qr(&client_url);
-
     let uinput_enabled = if cli.no_uinput {
         info!("Running with --no-uinput (virtual gamepad disabled)");
         false
@@ -283,30 +281,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         warn!("/dev/uinput is not writable; running in web-only mode");
         false
     };
-
-    println!();
-    println!("  ===============================================================");
-    println!("           Quack-Troller Desktop Web & Gamepad Server 🎮         ");
-    println!("  ===============================================================");
-    println!();
-    println!("{}", terminal_qr);
-    println!();
-    println!("  ┌─────────────────────────────────────────────────────────────┐");
-    let box_line = |text: String| println!("  │ {:<59} │", text);
-    box_line("Scan QR code above with your phone camera or web browser".into());
-    println!("  ├─────────────────────────────────────────────────────────────┤");
-    box_line(format!("URL: {}", client_url));
-    box_line(format!("Selected Adapter: {} ({})", network_selection.primary.name, network_selection.primary.ip));
-    let vpad_label = if uinput_enabled {
-        "Per-client (/dev/uinput)"
-    } else if cli.no_uinput {
-        "Disabled (--no-uinput)"
-    } else {
-        "Unavailable (/dev/uinput)"
-    };
-    box_line(format!("Virtual Gamepad:  {}", vpad_label));
-    println!("  └─────────────────────────────────────────────────────────────┘");
-    println!();
 
     let has_display = std::env::var("WAYLAND_DISPLAY").is_ok() || std::env::var("DISPLAY").is_ok();
     let show_gui = !cli.terminal_only && has_display;
@@ -335,7 +309,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = server.start() {
         error!("{e}");
     }
+    println!();
+    println!("  ===============================================================");
+    println!("           Quack-Troller Desktop Web & Gamepad Server 🎮         ");
+    println!("  ===============================================================");
+    println!();
+    let client_url = format!("http://{}:{}", network_selection.primary.ip, server.port());
+    println!("{}", qr::render_terminal_qr(&client_url));
+    println!();
+    println!("  ┌─────────────────────────────────────────────────────────────┐");
+    let box_line = |text: String| println!("  │ {:<59} │", text);
+    box_line("Scan QR code above with your phone camera or web browser".into());
+    println!("  ├─────────────────────────────────────────────────────────────┤");
+    box_line(format!("URL: {}", client_url));
+    box_line(format!("Selected Adapter: {} ({})", network_selection.primary.name, network_selection.primary.ip));
+    let vpad_label = if uinput_enabled {
+        "Per-client (/dev/uinput)"
+    } else if cli.no_uinput {
+        "Disabled (--no-uinput)"
+    } else {
+        "Unavailable (/dev/uinput)"
+    };
+    box_line(format!("Virtual Gamepad:  {}", vpad_label));
+    println!("  └─────────────────────────────────────────────────────────────┘");
+    println!();
+
     let hotspot = hotspot::HotspotCtl::new();
+    let ble = ble::BleHost::new(rt.handle().clone(), Arc::clone(&state));
 
     if show_gui {
         info!("Display detected. Opening desktop QR code app window...");
@@ -343,19 +343,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&state),
             Arc::clone(&server),
             hotspot.clone(),
+            Arc::clone(&ble),
             network_selection.primary.clone(),
             network_selection.all_candidates.clone(),
         );
         if let Err(e) = gui {
             warn!("GUI error: {}. Falling back to terminal mode.", e);
-            terminal::run(Arc::clone(&state), Arc::clone(&server), hotspot.clone(), network_selection.primary.clone());
+            terminal::run(Arc::clone(&state), Arc::clone(&server), hotspot.clone(), Arc::clone(&ble), network_selection.primary.clone());
         }
     }
     if !show_gui {
-        terminal::run(Arc::clone(&state), Arc::clone(&server), hotspot.clone(), network_selection.primary.clone());
+        terminal::run(Arc::clone(&state), Arc::clone(&server), hotspot.clone(), Arc::clone(&ble), network_selection.primary.clone());
     }
     // Restore the laptop's Wi-Fi before exiting
     hotspot.stop_and_wait();
+    ble.stop();
     server.stop();
 
     Ok(())

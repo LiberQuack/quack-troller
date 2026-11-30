@@ -1,6 +1,7 @@
 use crate::{serve_index, ws_handler, AppState, ConnInfo};
 use axum::routing::get;
 use axum::Router;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tower_http::compression::CompressionLayer;
@@ -13,13 +14,18 @@ pub struct ServerControl {
     rt: Handle,
     state: Arc<AppState>,
     host: String,
-    pub port: u16,
+    port: AtomicU16,
     pub error: Mutex<Option<String>>,
 }
 
 impl ServerControl {
     pub fn new(rt: Handle, state: Arc<AppState>, host: String, port: u16) -> Self {
-        ServerControl { rt, state, host, port, error: Mutex::new(None) }
+        ServerControl { rt, state, host, port: AtomicU16::new(port), error: Mutex::new(None) }
+    }
+
+    /// The port actually listened on (the requested one may have been taken)
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
     }
 
     pub fn is_serving(&self) -> bool {
@@ -43,7 +49,7 @@ impl ServerControl {
             .fallback_service(ServeDir::new(&self.state.web_dir))
             .layer(CompressionLayer::new())
             .with_state(Arc::clone(&self.state));
-        info!("Web server listening on http://{}:{}", self.host, self.port);
+        info!("Web server listening on http://{}:{}", self.host, self.port());
         self.rt.spawn(async move {
             let stopped = async move {
                 let _ = serving.wait_for(|on| !*on).await;
@@ -59,12 +65,27 @@ impl ServerControl {
         Ok(())
     }
 
+    /// Binds the requested port, or the next free one: common ports like 8080 are often taken (e.g. by Steam)
     fn bind(&self) -> Result<tokio::net::TcpListener, String> {
-        let addr = format!("{}:{}", self.host, self.port);
-        let std_listener = std::net::TcpListener::bind(&addr).map_err(|e| format!("Can't listen on {addr}: {e}"))?;
-        std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let _guard = self.rt.enter();
-        tokio::net::TcpListener::from_std(std_listener).map_err(|e| e.to_string())
+        let requested = self.port();
+        let mut first_error = String::new();
+        for port in requested..requested.saturating_add(20) {
+            let addr = format!("{}:{}", self.host, port);
+            let std_listener = match std::net::TcpListener::bind(&addr) {
+                Ok(l) => l,
+                Err(e) => {
+                    if first_error.is_empty() {
+                        first_error = format!("Can't listen on {addr}: {e}");
+                    }
+                    continue;
+                }
+            };
+            std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+            self.port.store(port, Ordering::Relaxed);
+            let _guard = self.rt.enter();
+            return tokio::net::TcpListener::from_std(std_listener).map_err(|e| e.to_string());
+        }
+        Err(first_error)
     }
 
     pub fn stop(&self) {

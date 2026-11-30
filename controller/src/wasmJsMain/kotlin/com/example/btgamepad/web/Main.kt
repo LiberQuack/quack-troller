@@ -46,6 +46,8 @@ import com.example.btgamepad.layout.InputEnvironment
 import com.example.btgamepad.layout.LocalInputEnvironment
 import androidx.compose.runtime.CompositionLocalProvider
 import kotlinx.browser.document
+import kotlinx.browser.window
+import kotlinx.serialization.json.JsonObject
 import kotlinx.coroutines.MainScope
 import org.jetbrains.compose.resources.ExperimentalResourceApi
 import org.jetbrains.compose.resources.preloadFont
@@ -59,12 +61,8 @@ private fun toggleFullscreen(): Unit =
 @OptIn(ExperimentalComposeUiApi::class)
 fun main() {
     lateinit var repository: LayoutRepository
-    val link = ServerLink { data -> repository.replaceDocument(LayoutsDocument.fromJson(data)) }
-    // Layouts live on the desktop server; it pushes them on connect and after every change
-    repository = LayoutRepository(object : LayoutStore {
-        override fun load(): String? = null
-        override fun save(json: String) = link.sendLayouts(json)
-    })
+    val (link, store) = createLink { data -> repository.replaceDocument(LayoutsDocument.fromJson(data)) }
+    repository = LayoutRepository(store)
     val aggregator = GamepadInputAggregator(onPress = {
         val scale = repository.document.value.hapticScale
         if (scale > 0f) {
@@ -83,7 +81,9 @@ fun main() {
         motionUnavailableReason = motionUnavailable,
         keysNote = "Keyboard keys work while this page has focus. Browsers can't read the phone's volume keys."
     )
-    link.connect()
+    if (link.connectLabel == null) {
+        link.connect()
+    }
 
     ComposeViewport(document.body!!) {
         WithSymbolFont {
@@ -93,6 +93,26 @@ fun main() {
         }
     }
 }
+
+// From the desktop server (http) the page talks to it directly and layouts live there. Served over HTTPS
+// (GitHub Pages) it's Bluetooth mode: Web Bluetooth needs a secure page, and layouts stay in this browser.
+private fun createLink(onLayouts: (JsonObject) -> Unit): Pair<PadLink, LayoutStore> {
+    if (window.location.protocol == "https:") {
+        val store = object : LayoutStore {
+            override fun load(): String? = window.localStorage.getItem(LAYOUTS_KEY)
+            override fun save(json: String) = window.localStorage.setItem(LAYOUTS_KEY, json)
+        }
+        return BleLink() to store
+    }
+    val link = ServerLink(onLayouts)
+    val store = object : LayoutStore {
+        override fun load(): String? = null
+        override fun save(json: String) = link.sendLayouts(json)
+    }
+    return link to store
+}
+
+private const val LAYOUTS_KEY = "quack-troller-layouts"
 
 // The browser build has no font with the arrow/check symbols the widgets use; register a bundled one as fallback
 @OptIn(ExperimentalResourceApi::class)
@@ -112,13 +132,14 @@ private fun WithSymbolFont(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInputAggregator, link: ServerLink) {
+private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInputAggregator, link: PadLink) {
     val doc by repository.document.collectAsState()
     val engine = LocalInputEnvironment.current?.engine
     LaunchedEffect(doc.activeLayout().bindings) { engine?.bindings = doc.activeLayout().bindings }
     val status by link.status
     val slot by link.slotLabel
     val latency by link.latency
+    val problem by link.problem
     var isEditMode by remember { mutableStateOf(false) }
     var showLayouts by remember { mutableStateOf(false) }
     var showLatencyHelp by remember { mutableStateOf(false) }
@@ -147,6 +168,11 @@ private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInput
             if (status == LinkStatus.CONNECTED) {
                 LatencyChip(latency) { showLatencyHelp = true }
             }
+            val connectLabel = link.connectLabel
+            if (connectLabel != null && status == LinkStatus.DISCONNECTED) {
+                HeaderButton(connectLabel, highlighted = true) { link.connect() }
+            }
+            problem?.let { Text(it, color = Color(0xFFFF5252), fontSize = 12.sp, maxLines = 2) }
             Box(Modifier.weight(1f))
             HeaderButton("Layout: ${doc.activeLayout().name}") { showLayouts = true }
             HeaderButton("Fullscreen") { toggleFullscreen() }
@@ -220,7 +246,7 @@ private fun LatencyHelp(latency: Latency, onClose: () -> Unit) {
         )) {
             Text("• $tip", color = Color(0xFFCCCCDD), fontSize = 13.sp)
         }
-        if (latency.transport != "WebRTC") {
+        if (latency.transport == "WebSocket") {
             Text(
                 "This browser is using the slower WebSocket link (no WebRTC). Chrome on Android gets the fast link.",
                 color = Color(0xFFFFD54F), fontSize = 13.sp
