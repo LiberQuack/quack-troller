@@ -411,6 +411,11 @@ fun WidgetConfigDialog(
                 if (draft.mode == TouchInputMode.GLIDE) {
                     RatioSlider("Deadzone", draft.deadzone, 0f..WidgetConfig.MAX_DEADZONE) { draft = draft.copy(deadzone = it).clamped() }
                     Text("Glide: how far to slide before a direction registers", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+                    Text("2-Clicks & Hold Action", color = Color(0xFFFFD54F), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Tap, then tap again and hold to press this input; slide while holding to add a direction.", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+                    OutlinedButton(onClick = { pickingDbl = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text(draft.doubleTapAction?.displayName ?: "None (Disabled)", color = Color.White, fontSize = 12.sp)
+                    }
                 }
                 Text(
                     if (draft.type == WidgetType.FOUR_BUTTON) "Assign 1 to 4 Buttons" else "Directional Slots (Max 2 Neighbor Inputs)",
@@ -575,25 +580,90 @@ fun HapticScaleSlider(scale: Float, onChange: (Float) -> Unit, modifier: Modifie
     }
 }
 
+/** A layout's sync status with the PC, and Commit / Resync where they apply */
+@Composable
+private fun LayoutSyncRow(sync: LayoutSyncUi, layout: GamepadLayout, onConfirm: (Triple<String, String, () -> Unit>) -> Unit) {
+    // Read here (list items recompose on their own) so the status follows commits and the PC's updates
+    sync.revision.value
+    val status = sync.status(layout.id)
+    val (text, color) = when (status) {
+        LayoutSyncStatus.SYNCED -> return
+        LayoutSyncStatus.CHANGED_HERE -> "Changed on this device" to Color(0xFFFFD54F)
+        LayoutSyncStatus.UPDATE_AVAILABLE -> "Changed here · the PC has a newer version" to Color(0xFF00E5FF)
+        LayoutSyncStatus.ONLY_HERE -> "Only on this device" to Color(0xFFA0A5BE)
+    }
+    Text(text, color = color, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+    if (sync.autoCommit) {
+        return
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SyncChip("Commit") {
+            if (status != LayoutSyncStatus.UPDATE_AVAILABLE) {
+                sync.commit(layout.id)
+                return@SyncChip
+            }
+            onConfirm(Triple(
+                "Commit “${layout.name}”?",
+                "The PC has a newer version of this layout. Committing replaces the PC's version with yours; devices that haven't changed this layout get yours too.",
+                { sync.commit(layout.id) }
+            ))
+        }
+        if (status == LayoutSyncStatus.UPDATE_AVAILABLE) {
+            SyncChip("Resync") {
+                onConfirm(Triple(
+                    "Resync “${layout.name}”?",
+                    "This takes the PC's version. Your changes to this layout on this device will be lost.",
+                    { sync.resync(layout.id) }
+                ))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncChip(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .padding(top = 3.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .border(1.dp, Color(0xFF3E4058), RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+    ) {
+        Text(label, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
 @Composable
 fun LayoutManagerDialog(
     repository: LayoutRepository,
     onDismiss: () -> Unit,
-    onEnterEditMode: () -> Unit
+    onEnterEditMode: () -> Unit,
+    // Web clients sharing layouts with a PC: per-layout commit/resync; null on Android (layouts are local)
+    sync: LayoutSyncUi? = null
 ) {
     val doc by repository.document.collectAsState()
     var showNew by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<GamepadLayout?>(null) }
+    // Title, message and action of a pending confirmation
+    var confirm by remember { mutableStateOf<Triple<String, String, () -> Unit>?>(null) }
 
     ModalShell(
         title = "Controller Layouts",
         onDismiss = onDismiss,
         scrollable = false,
         headerAction = {
-            Button(onClick = { showNew = true }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), modifier = Modifier.height(30.dp)) {
-                Icon(Icons.Default.Add, null, modifier = Modifier.size(14.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("New", fontSize = 11.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (sync != null) {
+                    OutlinedButton(onClick = { sync.refresh() }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), modifier = Modifier.height(30.dp)) {
+                        Text("Refresh", fontSize = 11.sp, color = Color.White)
+                    }
+                }
+                Button(onClick = { showNew = true }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), modifier = Modifier.height(30.dp)) {
+                    Icon(Icons.Default.Add, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("New", fontSize = 11.sp)
+                }
             }
         }
     ) {
@@ -612,6 +682,9 @@ fun LayoutManagerDialog(
                         Column {
                             Text(item.name, color = Color.White, fontSize = 13.sp, fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium)
                             Text("${item.widgets.size} widgets", color = Color(0xFFA0A5BE), fontSize = 10.sp)
+                            if (sync != null) {
+                                LayoutSyncRow(sync, item) { confirm = it }
+                            }
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -635,6 +708,24 @@ fun LayoutManagerDialog(
             scale = doc.hapticScale,
             onChange = { repository.setHapticScale(it) },
             modifier = Modifier.padding(top = 4.dp)
+        )
+        if (sync != null) {
+            val note = when (sync.autoCommit) {
+                true -> "Every change is saved to the PC right away."
+                false -> "Changes stay on this device until you commit them. Layouts you haven't changed follow the PC."
+            }
+            Text(note, color = Color(0xFFA0A5BE), fontSize = 10.sp)
+        }
+    }
+
+    confirm?.let { (title, message, action) ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            containerColor = Color(0xFF22222E),
+            title = { Text(title, color = Color.White) },
+            text = { Text(message, color = Color.LightGray) },
+            confirmButton = { TextButton({ action(); confirm = null }) { Text("Continue") } },
+            dismissButton = { TextButton({ confirm = null }) { Text("Cancel") } }
         )
     }
 

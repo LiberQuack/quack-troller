@@ -37,9 +37,53 @@ pub fn save_layouts(path: &Path, doc: &Value) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// Adds or replaces the layout with the same id; the rest of the shared document stays as it is.
+/// Devices commit one layout at a time, so one device's commit never undoes another's.
+pub fn upsert_layout(doc: &Value, layout: Value) -> Value {
+    let Some(id) = layout["id"].as_str().map(str::to_string) else { return doc.clone() };
+    let mut next = doc.clone();
+    if !next.is_object() {
+        next = serde_json::json!({ "activeLayoutId": id });
+    }
+    if !next["layouts"].is_array() {
+        next["layouts"] = serde_json::json!([]);
+    }
+    let layouts = next["layouts"].as_array_mut().unwrap();
+    match layouts.iter_mut().find(|l| l["id"] == id.as_str()) {
+        Some(existing) => *existing = layout,
+        None => layouts.push(layout),
+    }
+    next
+}
+
+pub fn delete_layout(doc: &Value, id: &str) -> Value {
+    let mut next = doc.clone();
+    let Some(layouts) = next["layouts"].as_array_mut() else { return next };
+    layouts.retain(|l| l["id"] != id);
+    let first = layouts.first().map(|l| l["id"].clone()).unwrap_or(Value::Null);
+    if next["activeLayoutId"] == id {
+        next["activeLayoutId"] = first;
+    }
+    next
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commits_and_deletes_one_layout_at_a_time() {
+        let doc = upsert_layout(&Value::Null, serde_json::json!({ "id": "a", "name": "A" }));
+        assert_eq!(doc["activeLayoutId"], "a");
+        let doc = upsert_layout(&doc, serde_json::json!({ "id": "b", "name": "B" }));
+        let doc = upsert_layout(&doc, serde_json::json!({ "id": "a", "name": "A2" }));
+        assert_eq!(doc["layouts"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["layouts"][0]["name"], "A2");
+        assert_eq!(upsert_layout(&doc, serde_json::json!({ "name": "no id" })), doc);
+        let doc = delete_layout(&doc, "a");
+        assert_eq!(doc["layouts"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["activeLayoutId"], "b");
+    }
 
     #[test]
     fn save_and_load_layouts_file() {

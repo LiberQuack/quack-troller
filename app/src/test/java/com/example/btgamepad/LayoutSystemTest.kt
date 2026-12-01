@@ -113,6 +113,55 @@ class LayoutSystemTest {
         assertFalse(parsed["d_tap4"]!!.eightWay)
     }
 
+    private fun layout(id: String, name: String) = DefaultLayouts.createDefaultLayout().copy(id = id, name = name)
+
+    private fun doc(vararg layouts: GamepadLayout) = LayoutsDocument(activeLayoutId = layouts.first().id, layouts = layouts.toList())
+
+    @Test
+    fun deviceLayoutsFollowThePcUnlessCustomized() {
+        val a = layout("a", "A")
+        val b = layout("b", "B")
+        val bases = mapOf("a" to LayoutMerge.json(a), "b" to LayoutMerge.json(b))
+        val local = doc(a, b.copy(name = "B mine"))
+        val server = doc(a.copy(name = "A new"), b.copy(name = "B new"), layout("c", "C"))
+
+        val (merged, nextBases) = LayoutMerge.merge(local, bases, server)
+        val byId = merged.layouts.associateBy { it.id }
+        assertEquals("A new", byId["a"]!!.name)
+        assertEquals("B mine", byId["b"]!!.name)
+        assertEquals("C", byId["c"]!!.name)
+        assertEquals(LayoutMerge.json(server.layouts[0]), nextBases["a"])
+        assertEquals(bases["b"], nextBases["b"])
+
+        assertEquals(LayoutSyncStatus.SYNCED, LayoutMerge.status(byId["a"], nextBases["a"], server.layouts[0]))
+        assertEquals(LayoutSyncStatus.UPDATE_AVAILABLE, LayoutMerge.status(byId["b"], nextBases["b"], server.layouts[1]))
+        assertEquals(LayoutSyncStatus.CHANGED_HERE, LayoutMerge.status(byId["b"], nextBases["b"], b))
+        assertEquals(LayoutSyncStatus.ONLY_HERE, LayoutMerge.status(layout("d", "D"), null, null))
+    }
+
+    @Test
+    fun deletionsStickOnTheDeviceAndFollowThePc() {
+        val a = layout("a", "A")
+        val b = layout("b", "B")
+        // "b" was deleted on this device: its base remains, so the PC's copy isn't added back
+        val bases = mapOf("a" to LayoutMerge.json(a), "b" to LayoutMerge.json(b))
+        val (merged, _) = LayoutMerge.merge(doc(a), bases, doc(a, b))
+        assertEquals(listOf("a"), merged.layouts.map { it.id })
+
+        // Removed on the PC: an untouched copy goes, a customized one stays
+        val local = doc(a, b.copy(name = "B mine"))
+        val (afterRemoval, nextBases) = LayoutMerge.merge(local, bases, doc(layout("z", "Z")))
+        assertEquals(listOf("b", "z"), afterRemoval.layouts.map { it.id })
+        assertFalse(nextBases.containsKey("a"))
+    }
+
+    @Test
+    fun savedLayoutsDontLookChangedAfterReloading() {
+        val original = doc(layout("a", "A"))
+        val reloaded = LayoutsDocument.fromJsonString(original.toJsonString())!!
+        assertEquals(LayoutMerge.json(original.layouts[0]), LayoutMerge.json(reloaded.layouts[0]))
+    }
+
     @Test
     fun glideDeadzonePersistsDefaultsAndClamps() {
         val dpad = DefaultLayouts.defaultWidgets().first { it.type == WidgetType.DPAD }

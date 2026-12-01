@@ -19,7 +19,7 @@ use axum::{
 };
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
-use layouts::{default_layouts_path, load_layouts, save_layouts};
+use layouts::{default_layouts_path, delete_layout, load_layouts, save_layouts, upsert_layout};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -363,13 +363,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn update_and_broadcast_layouts(state: &AppState, doc: Value) {
-    if let Err(e) = save_layouts(&state.layouts_path, &doc) {
+/// commit_layout / delete_layout from a device: changes that one layout in the shared document, saves it and
+/// pushes it to every device. Holds the lock throughout so simultaneous commits don't lose each other.
+async fn apply_layout_message(state: &AppState, ctrl: &WsControlMessage) -> bool {
+    if !matches!(ctrl.msg_type.as_str(), "commit_layout" | "delete_layout") {
+        return false;
+    }
+    let mut doc = state.layouts.write().await;
+    let next = match ctrl.msg_type.as_str() {
+        "commit_layout" => upsert_layout(&doc, ctrl.data.clone()),
+        _ => delete_layout(&doc, ctrl.data["id"].as_str().unwrap_or("")),
+    };
+    if let Err(e) = save_layouts(&state.layouts_path, &next) {
         warn!("Failed to save layouts to {}: {}", state.layouts_path.display(), e);
     }
-    let msg = layouts_sync_msg(&doc);
-    *state.layouts.write().await = doc;
-    let _ = state.layouts_tx.send(msg);
+    let _ = state.layouts_tx.send(layouts_sync_msg(&next));
+    *doc = next;
+    true
 }
 
 // The index sets the cookie that keeps a phone on the same controller slot across reconnects
@@ -447,8 +457,7 @@ async fn handle_manager(socket: WebSocket, state: Arc<AppState>) {
                     continue;
                 };
                 let Ok(ctrl) = serde_json::from_str::<WsControlMessage>(&text) else { continue };
-                if ctrl.msg_type == "update_layouts" && !ctrl.data.is_null() {
-                    update_and_broadcast_layouts(&state, ctrl.data).await;
+                if apply_layout_message(&state, &ctrl).await {
                     continue;
                 }
                 if ctrl.msg_type == "request_layouts" {
@@ -547,8 +556,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, client_id: Strin
                         let Ok(ctrl) = serde_json::from_str::<WsControlMessage>(&text) else {
                             continue;
                         };
-                        if ctrl.msg_type == "update_layouts" && !ctrl.data.is_null() {
-                            update_and_broadcast_layouts(&state, ctrl.data).await;
+                        if apply_layout_message(&state, &ctrl).await {
                             continue;
                         }
                         if ctrl.msg_type == "request_layouts" {

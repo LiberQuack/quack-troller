@@ -221,6 +221,11 @@ fun PadWidget(
     val isGlide = config.mode == TouchInputMode.GLIDE
     val isEightWay = isDpad && config.eightWay
     val deadzonePx = config.deadzone * sizePx / 2f
+    // Glide only: tap, then touch again within 320 ms and hold to press the double-tap action (like a stick's 2×L3)
+    val doubleTapAction = config.doubleTapAction.takeIf { isGlide }
+    var doubleTapHeld by remember(config.id) { mutableStateOf(false) }
+    var lastQuickTapUp by remember(config.id) { mutableStateOf(0L) }
+    var releaseDoubleTapJob by remember(config.id) { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(enabled, config.mode, isEightWay, config.slots) {
         if (!enabled) {
@@ -232,7 +237,8 @@ fun PadWidget(
     }
 
     fun dispatchSlots(slots: Collection<PadSlot>) {
-        onContribution(WidgetInputContribution.fromInputs(slots.mapNotNull { config.slots.get(it) }))
+        val inputs = slots.mapNotNull { config.slots.get(it) } + listOfNotNull(doubleTapAction.takeIf { doubleTapHeld })
+        onContribution(WidgetInputContribution.fromInputs(inputs))
     }
 
     val animatedCenter by animateOffsetAsState(
@@ -245,11 +251,18 @@ fun PadWidget(
     val gestureModifier = if (!enabled) {
         Modifier
     } else if (isGlide) {
-        Modifier.pointerInput(config.id, config.slots, sizePx, isDpad, isEightWay, deadzonePx) {
+        Modifier.pointerInput(config.id, config.slots, sizePx, isDpad, isEightWay, deadzonePx, doubleTapAction) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val origin = down.position
                 val downMs = nowMs()
+                val isSecondTap = doubleTapAction != null && downMs - lastQuickTapUp in 1..320L
+                if (isSecondTap) {
+                    releaseDoubleTapJob?.cancel()
+                    lastQuickTapUp = 0L
+                    doubleTapHeld = true
+                    dispatchSlots(emptyList())
+                }
                 crossCenter = origin
                 isTouching = true
                 clearHighlightJob?.cancel()
@@ -286,14 +299,29 @@ fun PadWidget(
                 }
 
                 isTouching = false
-                if (nowMs() - downMs < 150 && combo.isNotEmpty()) {
+                val duration = nowMs() - downMs
+                if (isSecondTap) {
+                    // Hold at least 70 ms so a quick double tap still registers as a press
+                    val remaining = (70L - duration).coerceAtLeast(0L)
+                    releaseDoubleTapJob = coroutineScope.launch {
+                        delay(remaining)
+                        doubleTapHeld = false
+                        onContribution(WidgetInputContribution())
+                    }
+                }
+                // A quick tap that never left the deadzone sends nothing: it may be the first half of a double tap
+                if (!isSecondTap && doubleTapAction != null && combo.isEmpty() && duration < 250) {
+                    lastQuickTapUp = nowMs()
+                }
+                if (!isSecondTap && duration < 150 && combo.isNotEmpty()) {
                     val flick = combo.toList()
                     coroutineScope.launch {
                         dispatchSlots(flick)
                         delay(50)
                         onContribution(WidgetInputContribution())
                     }
-                } else {
+                }
+                if (!isSecondTap && (duration >= 150 || combo.isEmpty())) {
                     onContribution(WidgetInputContribution())
                 }
 
@@ -480,6 +508,20 @@ fun PadWidget(
                     style = TextStyle(color = txtColor, fontSize = fontSp.coerceIn(11f, 24f).sp, fontWeight = FontWeight.Bold)
                 )
                 drawText(tl, topLeft = Offset(pos.x - tl.size.width / 2f, pos.y - tl.size.height / 2f))
+            }
+
+            if (doubleTapAction != null) {
+                val held = doubleTapHeld || activeState.isPressed(doubleTapAction)
+                val label = textMeasurer.measure(
+                    text = "2×${doubleTapAction.shortLabel}",
+                    style = TextStyle(
+                        color = if (held) Color(0xFFFFD54F) else Color(0xFF70758E),
+                        fontSize = (10f * scale).coerceIn(8f, 12f).sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
+                val bottom = canvasH - (8f * scale).dp.toPx()
+                drawText(label, topLeft = Offset(canvasW / 2f - label.size.width / 2f, bottom - label.size.height))
             }
 
             if (isEightWay) {

@@ -1,7 +1,7 @@
 use crate::ble::{BleHost, PAGE_URL};
 use crate::hotspot::{HotspotCtl, HotspotView};
 use crate::network;
-use crate::network::NetworkAdapter;
+use crate::network::{HotspotLink, LinkInfo, NetworkAdapter};
 use crate::qr::generate_qr_color_image;
 use crate::server::ServerControl;
 use crate::terminal::{LEARN_BLUETOOTH_MODE, LEARN_SAME_NETWORK};
@@ -63,6 +63,10 @@ pub struct DesktopGuiApp {
     published: bool,
     page: Page,
     adapters_read: Instant,
+    /// This PC's link on the selected adapter (band, signal, speed...)
+    link: Option<LinkInfo>,
+    /// The running hotspot's radio and joined phones
+    hotspot_link: Option<HotspotLink>,
 }
 
 impl DesktopGuiApp {
@@ -93,6 +97,8 @@ impl DesktopGuiApp {
             published: true,
             page: Page::Network,
             adapters_read: Instant::now(),
+            link: None,
+            hotspot_link: None,
         }
     }
 
@@ -235,6 +241,82 @@ fn latency_color(ms: Option<f32>) -> Color32 {
     RED
 }
 
+fn signal_rating(dbm: i32) -> (&'static str, Color32) {
+    if dbm >= -55 {
+        return ("excellent", GREEN);
+    }
+    if dbm >= -67 {
+        return ("good", GREEN);
+    }
+    if dbm >= -75 {
+        return ("fair", YELLOW);
+    }
+    ("weak", RED)
+}
+
+fn link_grid(ui: &mut egui::Ui, link: &LinkInfo) {
+    egui::Grid::new("link_info").num_columns(2).spacing([18.0, 5.0]).show(ui, |ui| {
+        let row = |ui: &mut egui::Ui, key: &str, value: RichText| {
+            ui.label(RichText::new(key).color(GREY));
+            ui.label(value);
+            ui.end_row();
+        };
+        if !link.wireless {
+            let speed = link.wired_mbps.map_or("unknown speed".to_string(), |s| format!("{s} Mbit/s"));
+            row(ui, "Connection", RichText::new(format!("Wired · {speed}")));
+            return;
+        }
+        row(ui, "Network", RichText::new(&link.ssid).strong());
+        let mut band = format!("{} · channel {} · {} MHz wide", link.band(), link.channel, link.width_mhz);
+        if link.dfs() {
+            band.push_str(" · radar (DFS) channel");
+        }
+        row(ui, "Band", RichText::new(band));
+        row(ui, "Standard", RichText::new(&link.standard));
+        if let Some(dbm) = link.signal_dbm {
+            let (rating, color) = signal_rating(dbm);
+            row(ui, "Signal", RichText::new(format!("{dbm} dBm ({rating})")).color(color));
+        }
+        // The receive rate is that of the last frame heard, which falls to beacon speed when idle: show the best
+        let best = link.rx_mbps.into_iter().chain(link.tx_mbps).fold(0f32, f32::max);
+        let mbps = |v: Option<f32>| v.map_or("–".to_string(), |v| format!("{v:.0}"));
+        ui.label(RichText::new("Link speed").color(GREY));
+        ui.label(format!("up to {best:.0} Mbit/s")).on_hover_text(format!(
+            "Sending at {} Mbit/s, last received at {} Mbit/s (drops when idle)",
+            mbps(link.tx_mbps),
+            mbps(link.rx_mbps)
+        ));
+        ui.end_row();
+        let (power, color) = match link.power_save {
+            true => ("On (adds latency)", YELLOW),
+            false => ("Off", GREEN),
+        };
+        row(ui, "Power saving", RichText::new(power).color(color));
+    });
+}
+
+/// Plain advice for whatever on this PC's link costs latency
+fn lag_hints(link: &LinkInfo, hotspot_on: bool) -> Vec<&'static str> {
+    let mut hints = Vec::new();
+    if !link.wireless {
+        return hints;
+    }
+    if link.signal_dbm.is_some_and(|d| d < -70) {
+        hints.push("Weak signal: phones reach this PC through the router, so move them closer or connect the PC by cable.");
+    }
+    // While the hotspot runs, 2.4 GHz is chosen on purpose (it shares the laptop's channel)
+    if link.band() == "2.4 GHz" && !hotspot_on {
+        hints.push("2.4 GHz is crowded and shared with Bluetooth: if the router also has 5 GHz, put this PC and the phones there.");
+    }
+    if link.dfs() {
+        hints.push("Radar (DFS) channel: the router may suddenly switch channel and freeze everyone for up to a minute. Channels 36-48 or 149-161 avoid it.");
+    }
+    if link.power_save {
+        hints.push("Wi-Fi power saving delays packets to and from this PC (the hotspot turns it off while it runs).");
+    }
+    hints
+}
+
 pub const LEARN_PUBLISHED: &str = "The online page is the same joystick, published on GitHub over HTTPS. HTTPS lets phones \
 use motion controls (gyro, shake). The page then connects straight to this PC over the local network: Chrome asks once to \
 allow local network access (tap Allow). Loading it needs internet the first time; the hotspot shares this PC's internet \
@@ -346,7 +428,7 @@ impl eframe::App for DesktopGuiApp {
 
         let v = self.hotspot.view();
         self.drive(&v);
-        self.refresh_adapters();
+        self.refresh_adapters(v.up.as_ref().and_then(|up| up["iface"].as_str()));
 
         egui::Panel::left("sidebar").exact_size(280.0).resizable(false).show(ui, |ui| {
             self.sidebar(ui, &v);
@@ -373,7 +455,7 @@ impl eframe::App for DesktopGuiApp {
 impl DesktopGuiApp {
     /// IP addresses change when the laptop moves to another Wi-Fi network (the hotspot can do that), so
     /// the list behind the same-network QR is re-read every few seconds
-    fn refresh_adapters(&mut self) {
+    fn refresh_adapters(&mut self, hotspot_iface: Option<&str>) {
         if self.adapters_read.elapsed() < Duration::from_secs(3) {
             return;
         }
@@ -382,6 +464,8 @@ impl DesktopGuiApp {
         self.all_adapters = fresh.all_candidates.into_iter().filter(|a| a.name != "qh0").collect();
         let same = self.all_adapters.iter().find(|a| a.name == self.selected_adapter.name).cloned();
         self.selected_adapter = same.unwrap_or(fresh.primary);
+        self.link = network::link_info(&self.selected_adapter.name);
+        self.hotspot_link = hotspot_iface.and_then(network::hotspot_link);
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui, v: &HotspotView) {
@@ -482,6 +566,7 @@ impl DesktopGuiApp {
             return;
         }
         self.same_network(ui, ctx);
+        self.connection_quality(ui, v.up.is_some());
         if v.up.is_some() {
             ui.add_space(12.0);
             ui.label(RichText::new("The hotspot is on: its own codes are on the Wi-Fi hotspot page.").size(12.0).color(GREY));
@@ -548,14 +633,14 @@ impl DesktopGuiApp {
         }
         let port = self.server.port();
         if ui.button(RichText::new("Open in this PC's browser").size(15.0).strong()).clicked() {
-            let _ = std::process::Command::new("xdg-open").arg(format!("http://127.0.0.1:{port}/?manage=1")).spawn();
+            let _ = std::process::Command::new("xdg-open").arg(format!("http://127.0.0.1:{port}/?manage=1&autocommit=1")).spawn();
         }
         ui.add_space(18.0);
         ui.label(RichText::new("Or edit on a phone").size(16.0).strong());
         ui.add_space(8.0);
-        let mut ways = vec![("Phones on the same Wi-Fi", format!("http://{}:{port}/?manage=1", self.selected_adapter.ip))];
+        let mut ways = vec![("Phones on the same Wi-Fi", format!("http://{}:{port}/?manage=1&autocommit=1", self.selected_adapter.ip))];
         if let Some(gateway) = v.up.as_ref().and_then(|up| up["gateway"].as_str()) {
-            ways.push(("Phones on the hotspot", format!("http://{gateway}:{port}/?manage=1")));
+            ways.push(("Phones on the hotspot", format!("http://{gateway}:{port}/?manage=1&autocommit=1")));
         }
         ui.columns(ways.len(), |cols| {
             for (col, (title, url)) in cols.iter_mut().zip(&ways) {
@@ -572,6 +657,31 @@ impl DesktopGuiApp {
             let note = "Bluetooth players keep their layouts on their phone: they edit them from the page's Layout button.";
             ui.label(RichText::new(note).size(12.0).color(GREY));
         }
+    }
+
+    /// Band, signal and speed of this PC's link, with what to do about anything that adds lag
+    fn connection_quality(&mut self, ui: &mut egui::Ui, hotspot_on: bool) {
+        let Some(link) = self.link.clone() else { return };
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("This PC's connection").size(16.0).strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - 560.0).max(0.0) / 2.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(560.0);
+                link_grid(ui, &link);
+                ui.add_space(8.0);
+                let hints = lag_hints(&link, hotspot_on);
+                if hints.is_empty() {
+                    ui.label(RichText::new("Nothing on this connection is adding lag.").color(GREEN));
+                }
+                for hint in hints {
+                    ui.label(RichText::new(format!("! {hint}")).color(YELLOW));
+                }
+            });
+        });
     }
 
     fn server_off(&mut self, ui: &mut egui::Ui) {
@@ -692,15 +802,6 @@ impl DesktopGuiApp {
             });
         });
         ui.add_space(8.0);
-        let band = match up["freq"].as_u64().is_some_and(|f| f < 3000) {
-            true => "2.4 GHz",
-            false => "5 GHz",
-        };
-        ui.label(RichText::new(format!("Channel {} ({band})", up["channel"])).size(11.5).color(GREY)).on_hover_text(format!(
-            "Mode: {} · runs on {}",
-            up["mode"].as_str().unwrap_or(""),
-            up["backend"].as_str().unwrap_or("")
-        ));
         if let Some(w) = &v.upstream_warning {
             ui.label(RichText::new(format!("! {w}")).color(YELLOW));
         }
@@ -708,7 +809,87 @@ impl DesktopGuiApp {
             let note = "This hotspot has no internet: phones that never opened the online page need this PC's page.";
             ui.label(RichText::new(note).size(11.5).color(YELLOW));
         }
+        self.hotspot_status(ui, v);
         self.lower_lag(ui, v);
+    }
+
+    /// What the hotspot is running on and how each phone is connected
+    fn hotspot_status(&mut self, ui: &mut egui::Ui, v: &HotspotView) {
+        let up = v.up.clone().unwrap_or_default();
+        let Some(hs) = self.hotspot_link.clone() else { return };
+        let bluetooth = self.report.as_ref().and_then(|r| r["bluetooth"].as_array().map(Vec::len)).unwrap_or(0);
+        let laptop_ssid = self.link.as_ref().map(|l| l.ssid.clone()).unwrap_or_default();
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("Hotspot status").size(16.0).strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - 560.0).max(0.0) / 2.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(560.0);
+                egui::Grid::new("hotspot_status").num_columns(2).spacing([18.0, 5.0]).show(ui, |ui| {
+                    let row = |ui: &mut egui::Ui, key: &str, value: RichText| {
+                        ui.label(RichText::new(key).color(GREY));
+                        ui.label(value);
+                        ui.end_row();
+                    };
+                    row(ui, "Network", RichText::new(up["ssid"].as_str().unwrap_or("")).strong());
+                    let mut band = format!("{} · channel {} · {} MHz wide", network::band_of(hs.freq_mhz), hs.channel, hs.width_mhz);
+                    let five_blocked = self.report.as_ref().is_some_and(|r| r["five_ghz"]["ok"].as_bool() == Some(false));
+                    if hs.freq_mhz < 3000 && five_blocked {
+                        band.push_str(" (5 GHz not available on this card)");
+                    }
+                    row(ui, "Band", RichText::new(band));
+                    let kind = match up["mode"].as_str() {
+                        Some("p2p-go") => "Wi-Fi Direct group (how this card runs a second channel)",
+                        _ => "Access point",
+                    };
+                    row(ui, "Type", RichText::new(kind));
+
+                    let upstream = up["upstream_freq"].as_u64().map(|f| f as u32);
+                    let laptop = match upstream {
+                        None => ("Off · phones get no internet".to_string(), YELLOW),
+                        Some(f) if f == hs.freq_mhz => (format!("{laptop_ssid} · same channel"), GREEN),
+                        Some(f) => (
+                            format!("{laptop_ssid} · {} channel {} · radio alternates", network::band_of(f), network::channel_of(f)),
+                            YELLOW,
+                        ),
+                    };
+                    row(ui, "Laptop's Wi-Fi", RichText::new(laptop.0).color(laptop.1));
+                    let internet = match up["share"].as_bool() == Some(true) && upstream.is_some() {
+                        true => ("Shared from this PC", GREEN),
+                        false => ("Not shared", GREY),
+                    };
+                    row(ui, "Internet", RichText::new(internet.0).color(internet.1));
+                    let bt = match bluetooth {
+                        0 => ("None connected".to_string(), GREEN),
+                        n => (format!("{n} device(s) connected"), YELLOW),
+                    };
+                    row(ui, "Bluetooth", RichText::new(bt.0).color(bt.1));
+
+                    if hs.stations.is_empty() {
+                        row(ui, "Phones", RichText::new("None yet").color(GREY));
+                    }
+                    for (i, st) in hs.stations.iter().enumerate() {
+                        let key = match i {
+                            0 => "Phones",
+                            _ => "",
+                        };
+                        let name = hs.names.get(&st.mac).cloned().unwrap_or_else(|| st.mac.clone());
+                        let speed = st.rx_mbps.into_iter().chain(st.tx_mbps).fold(0f32, f32::max);
+                        let (text, color) = match st.signal_dbm {
+                            Some(dbm) => {
+                                let (rating, color) = signal_rating(dbm);
+                                (format!("{name} · {dbm} dBm ({rating}) · {speed:.0} Mbit/s · {}", st.standard), color)
+                            }
+                            None => (format!("{name} · {speed:.0} Mbit/s · {}", st.standard), Color32::WHITE),
+                        };
+                        row(ui, key, RichText::new(text).color(color));
+                    }
+                });
+            });
+        });
     }
 
     /// Improvements that still apply to the running hotspot, each one click away. Network changes restart the
@@ -726,6 +907,20 @@ impl DesktopGuiApp {
         ui.label(RichText::new("Lower the lag").size(16.0).strong());
         ui.add_space(6.0);
         if !hopping && bluetooth.is_empty() {
+            // On 2.4 GHz "nothing left to fix" is only true for this card: 5 GHz would still be faster
+            let five = &report["five_ghz"];
+            if network::band_of(up["freq"].as_u64().unwrap_or(0) as u32) == "2.4 GHz" && five["ok"].as_bool() == Some(false) {
+                ui.label(RichText::new("Best this PC can do: same channel as the laptop, no Bluetooth in the way.").color(GREEN));
+                ui.horizontal_wrapped(|ui| {
+                    let text = format!(
+                        "It's 2.4 GHz because this Wi-Fi card can't host on 5 GHz ({}). A USB Wi-Fi adapter that can would cut the lag further.",
+                        five["message"].as_str().unwrap_or("not allowed here")
+                    );
+                    ui.label(RichText::new(text).size(12.0).color(GREY));
+                    self.learn_button(ui, "Why not 5 GHz?", five["learn_more"].as_str().unwrap_or(""));
+                });
+                return;
+            }
             ui.label(RichText::new("Already at its best: the hotspot shares the laptop's channel and no Bluetooth device is connected.").color(GREEN));
             return;
         }

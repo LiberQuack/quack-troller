@@ -1,4 +1,6 @@
 use crate::{serve_index, ws_handler, AppState, ConnInfo};
+use axum::http::header::CACHE_CONTROL;
+use axum::http::HeaderValue;
 use axum::routing::get;
 use axum::Router;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -6,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::{error, info};
 
 /// Serving on/off for the GUI toggle and the terminal. Stopping also closes connected players
@@ -48,6 +51,8 @@ impl ServerControl {
             .route("/ws", get(ws_handler))
             .fallback_service(ServeDir::new(&self.state.web_dir))
             .layer(CompressionLayer::new())
+            // Revalidate the web client on every load so an updated app never runs a stale one
+            .layer(SetResponseHeaderLayer::if_not_present(CACHE_CONTROL, HeaderValue::from_static("no-cache")))
             .with_state(Arc::clone(&self.state));
         info!("Web server listening on http://{}:{}", self.host, self.port());
         self.rt.spawn(async move {

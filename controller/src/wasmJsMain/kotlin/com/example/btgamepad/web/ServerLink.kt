@@ -4,6 +4,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.browser.window
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -38,7 +39,7 @@ private const val LATENCY_REPORT_MS = 1000
 // when it opens, the WebSocket otherwise
 /** [host] is "ip:port" of the desktop server: the page's own origin, or the PC named by the published page's ?server= */
 /** [manager]: only edits layouts (the desktop's "Manage layouts"): no player slot, no inputs, no WebRTC */
-class ServerLink(private val host: String, private val manager: Boolean, private val onLayouts: (JsonObject) -> Unit) : PadLink {
+class ServerLink(private val host: String, private val manager: Boolean, private val onLayouts: (JsonObject?) -> Unit) : PadLink {
     override val status = mutableStateOf(LinkStatus.CONNECTING)
     override val slotLabel = mutableStateOf("")
     override val latency = mutableStateOf(Latency(null, "WebSocket"))
@@ -113,13 +114,9 @@ class ServerLink(private val host: String, private val manager: Boolean, private
         ws.send(bytes)
     }
 
-    fun sendLayouts(json: String) {
-        val data = Json.parseToJsonElement(json)
-        sendText(buildJsonObject { put("type", "update_layouts"); put("data", data) }.toString())
-    }
-
-    fun requestLayouts() {
-        sendText(buildJsonObject { put("type", "request_layouts") }.toString())
+    /** Layout messages to the PC: request_layouts, commit_layout, delete_layout */
+    fun send(type: String, data: JsonElement) {
+        sendText(buildJsonObject { put("type", type); put("data", data) }.toString())
     }
 
     private fun sendText(text: String) {
@@ -155,7 +152,8 @@ class ServerLink(private val host: String, private val manager: Boolean, private
         val msg = runCatching { Json.parseToJsonElement(text) }.getOrNull() as? JsonObject ?: return
         val type = (msg["type"] as? JsonPrimitive)?.content
         if (type == "layouts_sync") {
-            (msg["data"] as? JsonObject)?.let(onLayouts)
+            // null: the PC has no layouts yet
+            onLayouts(msg["data"] as? JsonObject)
             return
         }
         if (type == "rtc_answer") {

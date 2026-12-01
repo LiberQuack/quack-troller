@@ -39,6 +39,7 @@ import androidx.compose.ui.window.ComposeViewport
 import com.example.btgamepad.layout.GamepadInputAggregator
 import com.example.btgamepad.layout.LayoutRepository
 import com.example.btgamepad.layout.LayoutStore
+import com.example.btgamepad.layout.LayoutSyncUi
 import com.example.btgamepad.layout.LayoutsDocument
 import com.example.btgamepad.ui.GamepadLayoutCanvas
 import com.example.btgamepad.ui.LayoutManagerDialog
@@ -64,8 +65,9 @@ private fun toggleFullscreen(): Unit =
 @OptIn(ExperimentalComposeUiApi::class)
 fun main() {
     lateinit var repository: LayoutRepository
-    val (link, store) = createLink { data -> repository.replaceDocument(LayoutsDocument.fromJson(data)) }
+    val (link, store, deviceLayouts) = createLink()
     repository = LayoutRepository(store)
+    deviceLayouts?.repository = repository
     val aggregator = GamepadInputAggregator(onPress = {
         val scale = repository.document.value.hapticScale
         if (scale > 0f) {
@@ -91,7 +93,7 @@ fun main() {
     ComposeViewport(document.body!!) {
         WithSymbolFont {
             CompositionLocalProvider(LocalInputEnvironment provides environment) {
-                WebGamepadApp(repository, aggregator, link)
+                WebGamepadApp(repository, aggregator, link, deviceLayouts)
             }
         }
     }
@@ -99,28 +101,30 @@ fun main() {
 
 // From the desktop server (http) the page talks to it directly and layouts live there. The published HTTPS copy
 // (GitHub Pages) does the same with ?server=ip:port, otherwise it's Bluetooth mode with layouts kept in this browser.
-private fun createLink(onLayouts: (JsonObject) -> Unit): Pair<PadLink, LayoutStore> {
+private fun createLink(): Triple<PadLink, LayoutStore, DeviceLayouts?> {
     val server = serverParam()
     if (isPublishedPage() && server == null) {
         val store = object : LayoutStore {
             override fun load(): String? = window.localStorage.getItem(LAYOUTS_KEY)
             override fun save(json: String) = window.localStorage.setItem(LAYOUTS_KEY, json)
         }
-        return BleLink() to store
+        return Triple(BleLink(), store, null)
     }
     server?.let { window.localStorage.setItem(SERVER_KEY, it) }
-    val link = ServerLink(server ?: window.location.host, isManagerPage(), onLayouts)
-    val store = object : LayoutStore {
-        override fun load(): String? = null
-        override fun save(json: String) = link.sendLayouts(json)
-    }
-    return link to store
+    val host = server ?: window.location.host
+    lateinit var deviceLayouts: DeviceLayouts
+    val link = ServerLink(host, isManagerPage()) { data -> deviceLayouts.onServerDocument(data?.let(LayoutsDocument::fromJson)) }
+    deviceLayouts = DeviceLayouts(host, isAutoCommit(), link::send)
+    return Triple(link, deviceLayouts, deviceLayouts)
 }
 
 private fun isPublishedPage(): Boolean = window.location.protocol == "https:"
 
 // The desktop app's "Manage layouts" opens this page with ?manage=1: layout editing only, not a player
 private fun isManagerPage(): Boolean = js("new URLSearchParams(window.location.search).get('manage') === '1'")
+
+// ?autocommit=1 (the desktop's Layouts links): every layout change goes straight to the PC
+private fun isAutoCommit(): Boolean = js("new URLSearchParams(window.location.search).get('autocommit') === '1'")
 
 private fun serverParam(): String? = js("new URLSearchParams(window.location.search).get('server')")
 
@@ -150,7 +154,7 @@ private fun WithSymbolFont(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInputAggregator, link: PadLink) {
+private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInputAggregator, link: PadLink, layoutSync: LayoutSyncUi?) {
     val doc by repository.document.collectAsState()
     val engine = LocalInputEnvironment.current?.engine
     LaunchedEffect(doc.activeLayout().bindings) { engine?.bindings = doc.activeLayout().bindings }
@@ -168,7 +172,8 @@ private fun WebGamepadApp(repository: LayoutRepository, aggregator: GamepadInput
         LayoutManagerDialog(
             repository = repository,
             onDismiss = { showLayouts = false },
-            onEnterEditMode = { isEditMode = true }
+            onEnterEditMode = { isEditMode = true },
+            sync = layoutSync
         )
     }
 
