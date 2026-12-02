@@ -40,6 +40,7 @@ import com.example.btgamepad.ble.state.BleUiEvent
 import com.example.btgamepad.layout.AndroidMotionSource
 import com.example.btgamepad.layout.GamepadInputAggregator
 import com.example.btgamepad.layout.InputBindingsEngine
+import com.example.btgamepad.layout.MacroPlayer
 import com.example.btgamepad.layout.InputEnvironment
 import com.example.btgamepad.layout.LocalInputEnvironment
 import com.example.btgamepad.layout.LayoutRepository
@@ -231,6 +232,10 @@ fun GamepadScreen(
     DisposableEffect(Unit) { onDispose { aggregator.clearAll() } }
 
     val scope = rememberCoroutineScope()
+    remember {
+        val player = MacroPlayer(scope, { layoutRepo.document.value.macros }, aggregator::updateWidget)
+        aggregator.onMacroPress = player::play
+    }
     val engine = remember { InputBindingsEngine(aggregator, scope) }
     val motion = remember { AndroidMotionSource(context, engine::onMotion) }
     val environment = remember {

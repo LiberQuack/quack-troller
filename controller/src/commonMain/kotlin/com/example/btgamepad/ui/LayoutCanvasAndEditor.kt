@@ -23,6 +23,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -33,8 +36,28 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.zIndex
 import com.example.btgamepad.layout.*
+import com.example.btgamepad.widgets.LocalMacros
 import com.example.btgamepad.widgets.RenderGamepadWidget
 import kotlin.math.roundToInt
+
+/** Readable text fields on the dialogs' dark background */
+internal val fieldColors: TextFieldColors
+    @Composable get() = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = Color.White,
+        unfocusedTextColor = Color.White,
+        focusedLabelColor = Color(0xFF81D4FA),
+        unfocusedLabelColor = Color(0xFFB0B0C0)
+    )
+
+internal val chipColors: SelectableChipColors
+    @Composable get() = FilterChipDefaults.filterChipColors(
+        labelColor = Color(0xFFD0D0DC),
+        selectedContainerColor = Color(0xFF2979FF),
+        selectedLabelColor = Color.White
+    )
+
+/** What the canvas shows: its screen shape and size (dp and px), and the widgets as arranged for it */
+private data class ShownLayout(val shape: ScreenShape, val canvas: DesignSize, val metrics: CanvasMetrics, val pxPerDp: Float, val widgets: List<WidgetConfig>)
 
 @Composable
 fun GamepadLayoutCanvas(
@@ -51,8 +74,23 @@ fun GamepadLayoutCanvas(
     var showAddWidgetDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
     var showBindings by remember { mutableStateOf(false) }
-    var draftWidgets by remember(layout.id, layout.widgets) { mutableStateOf(layout.widgets) }
+    // Widgets while one is dragged or resized, until the saved layout comes back. One state per layout: drag
+    // handlers outlive recompositions and must keep writing to the state being drawn
+    var dragDraft by remember(layout.id) { mutableStateOf<List<WidgetConfig>?>(null) }
+    // Set once the canvas is measured; edits are saved for its screen shape
+    var shown by remember { mutableStateOf<ShownLayout?>(null) }
+    // A drag places widgets on purpose; a settings change (size, stacking, a new widget) has new overlaps fitted away
+    fun saveEdits(fitNew: Boolean = false, change: (List<WidgetConfig>) -> List<WidgetConfig>) {
+        val current = shown ?: return
+        var edited = change(current.widgets)
+        if (fitNew) {
+            edited = LayoutFit.fit(edited, current.metrics, current.pxPerDp, LayoutFit.overlapping(current.widgets, current.metrics))
+        }
+        repository.saveShapeEdits(layout.id, current.shape, edited, current.canvas)
+    }
     val activeState by aggregator.state.collectAsState()
+    val macros = repository.document.collectAsState().value.macros
+    var showMacros by remember { mutableStateOf(false) }
 
     LaunchedEffect(layout.id, isEditMode) { aggregator.clearAll() }
 
@@ -72,7 +110,15 @@ fun GamepadLayoutCanvas(
     ) {
         val canvasW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val canvasH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-        val refH = minOf(canvasH, canvasW / 2.25f).coerceAtLeast(1f)
+        val metrics = CanvasMetrics(canvasW, canvasH)
+        val refH = metrics.refH
+        val shape = ScreenShape.of(canvasW, canvasH)
+        val canvasDp = DesignSize(maxWidth.value, maxHeight.value)
+        val arranged = remember(layout, canvasW, canvasH, density.density) { layout.widgetsFor(metrics, density.density) }
+        val latestArranged by rememberUpdatedState(arranged)
+        SideEffect { shown = ShownLayout(shape, canvasDp, metrics, density.density, arranged) }
+        LaunchedEffect(arranged) { dragDraft = null }
+        val draftWidgets = dragDraft ?: arranged
 
         if (isEditMode) {
             Canvas(Modifier.fillMaxSize()) {
@@ -86,10 +132,9 @@ fun GamepadLayoutCanvas(
 
         draftWidgets.forEach { widget ->
             key(widget.id) {
-                val rawH = widget.heightRatio * refH
-                val rawW = widget.widthRatio * refH
-                val wPx = if (widget.keepsSquareAspect()) minOf(rawW, rawH).coerceAtMost(canvasW) else rawW.coerceAtMost(canvasW)
-                val hPx = if (widget.keepsSquareAspect()) wPx else rawH.coerceAtMost(canvasH)
+                val rect = metrics.rectOf(widget)
+                val wPx = rect.width
+                val hPx = rect.height
                 val availX = (canvasW - wPx).coerceAtLeast(0f)
                 val availY = (canvasH - hPx).coerceAtLeast(0f)
                 val wDp = with(density) { wPx.toDp() }
@@ -98,17 +143,22 @@ fun GamepadLayoutCanvas(
 
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset((widget.x * availX).roundToInt(), (widget.y * availY).roundToInt()) }
+                        .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
                         .zIndex(if (isSelected) 5f else 1f)
                 ) {
-                    RenderGamepadWidget(widget, wDp, hDp, enabled = !isEditMode, activeState = activeState) {
-                        aggregator.updateWidget(widget.id, it)
+                    CompositionLocalProvider(LocalMacros provides macros) {
+                        RenderGamepadWidget(widget, wDp, hDp, enabled = !isEditMode, activeState = activeState) {
+                            aggregator.updateWidget(widget.id, it)
+                        }
                     }
 
                     if (isEditMode) {
                         val cur by rememberUpdatedState(widget)
-                        val draft by rememberUpdatedState(draftWidgets)
-                        val commit = { repository.updateLayoutWidgets(layout.id, draftWidgets) }
+                        // Touch can send several moves per frame, before `cur` catches up: each gesture adds up its own moves
+                        fun replace(updated: WidgetConfig) {
+                            dragDraft = (dragDraft ?: latestArranged).map { if (it.id == updated.id) updated else it }
+                        }
+                        val commit = { saveEdits { dragDraft ?: it } }
 
                         Box(
                             modifier = Modifier
@@ -120,13 +170,26 @@ fun GamepadLayoutCanvas(
                                     detectTapGestures { selectedWidgetId = cur.id }
                                 }
                                 .pointerInput(widget.id, availX, availY) {
+                                    var start = cur
+                                    var moved = Offset.Zero
                                     detectDragGestures(
-                                        onDragStart = { selectedWidgetId = cur.id },
+                                        onDragStart = {
+                                            selectedWidgetId = cur.id
+                                            start = cur
+                                            moved = Offset.Zero
+                                        },
                                         onDrag = { change, d ->
                                             change.consume()
-                                            val nx = if (availX > 1f) ((cur.x * availX + d.x) / availX).coerceIn(0f, 1f) else cur.x
-                                            val ny = if (availY > 1f) ((cur.y * availY + d.y) / availY).coerceIn(0f, 1f) else cur.y
-                                            draftWidgets = draft.map { if (it.id == cur.id) cur.copy(x = nx, y = ny) else it }
+                                            moved += d
+                                            var nx = start.x
+                                            var ny = start.y
+                                            if (availX > 1f) {
+                                                nx = (start.x + moved.x / availX).coerceIn(0f, 1f)
+                                            }
+                                            if (availY > 1f) {
+                                                ny = (start.y + moved.y / availY).coerceIn(0f, 1f)
+                                            }
+                                            replace(start.copy(x = nx, y = ny))
                                         },
                                         onDragEnd = commit,
                                         onDragCancel = commit
@@ -155,18 +218,24 @@ fun GamepadLayoutCanvas(
                                     .align(Alignment.BottomEnd)
                                     .offset(6.dp, 6.dp)
                                     .pointerInput(widget.id, refH) {
+                                        var start = cur
+                                        var moved = Offset.Zero
                                         detectDragGestures(
+                                            onDragStart = {
+                                                start = cur
+                                                moved = Offset.Zero
+                                            },
                                             onDrag = { change, d ->
                                                 change.consume()
-                                                val dW = d.x / refH
-                                                val dH = d.y / refH
-                                                val upd = if (cur.keepsSquareAspect()) {
-                                                    val s = cur.heightRatio + (dW + dH) * 0.5f
-                                                    cur.copy(widthRatio = s, heightRatio = s).clamped()
-                                                } else {
-                                                    cur.copy(widthRatio = cur.widthRatio + dW, heightRatio = cur.heightRatio + dH).clamped()
+                                                moved += d
+                                                val dW = moved.x / refH
+                                                val dH = moved.y / refH
+                                                if (start.keepsSquareAspect()) {
+                                                    val s = start.heightRatio + (dW + dH) * 0.5f
+                                                    replace(start.copy(widthRatio = s, heightRatio = s).clamped())
+                                                    return@detectDragGestures
                                                 }
-                                                draftWidgets = draft.map { if (it.id == cur.id) upd else it }
+                                                replace(start.copy(widthRatio = start.widthRatio + dW, heightRatio = start.heightRatio + dH).clamped())
                                             },
                                             onDragEnd = commit,
                                             onDragCancel = commit
@@ -188,6 +257,10 @@ fun GamepadLayoutCanvas(
         }
 
         if (isEditMode) {
+            ShapeBar(layout, shape, Modifier.align(Alignment.BottomCenter).padding(bottom = 46.dp).zIndex(20f),
+                onMakeMain = { repository.makeMainDesign(layout.id, shape, arranged, canvasDp) },
+                onAutoFit = { repository.autoFitShape(layout.id, shape) }
+            )
             Surface(
                 color = Color(0xEE1E1E2B),
                 shape = RoundedCornerShape(20.dp),
@@ -199,11 +272,16 @@ fun GamepadLayoutCanvas(
                     EditorChip("+ Add", Color(0xFF2979FF), Color.White) { showAddWidgetDialog = true }
                     EditorChip("↺ Reset", Color(0xFF3A3A50), Color(0xFFFFD54F)) { showResetConfirm = true }
                     EditorChip("Keys & Motion", Color(0xFF3A3A50), Color.White) { showBindings = true }
+                    EditorChip("Macros", Color(0xFF3A3A50), Color(0xFF26C6DA)) { showMacros = true }
                     EditorChip("Layouts", Color(0xFF3A3A50), Color.White) { onOpenLayoutManager() }
                     EditorChip("✓ Done", Color(0xFF00C853), Color.White) { selectedWidgetId = null; onExitEditMode() }
                 }
             }
         }
+    }
+
+    if (showMacros) {
+        MacroLibraryDialog(macros, repository::saveMacro, repository::deleteMacro) { showMacros = false }
     }
 
     if (showBindings) {
@@ -219,7 +297,7 @@ fun GamepadLayoutCanvas(
                     border = BorderStroke(1.dp, Color(0xFF3C3E54)),
                     modifier = Modifier.fillMaxWidth().clickable {
                         val nw = DefaultLayouts.createTemplateWidget(type)
-                        repository.addWidget(layout.id, nw)
+                        saveEdits(fitNew = true) { it + nw }
                         selectedWidgetId = nw.id
                         showAddWidgetDialog = false
                         editingWidget = nw
@@ -237,8 +315,13 @@ fun GamepadLayoutCanvas(
     editingWidget?.let { target ->
         WidgetConfigDialog(
             widget = target,
+            macros = macros,
+            onSaveMacro = repository::saveMacro,
             onDismiss = { editingWidget = null },
-            onSave = { repository.updateWidget(layout.id, it); editingWidget = null },
+            onSave = { updated ->
+                saveEdits(fitNew = true) { widgets -> widgets.map { if (it.id == updated.id) updated else it } }
+                editingWidget = null
+            },
             onDelete = {
                 aggregator.removeWidget(target.id)
                 repository.deleteWidget(layout.id, target.id)
@@ -267,6 +350,44 @@ fun GamepadLayoutCanvas(
     }
 }
 
+/** Edit mode: which screen shape this is, whether it's the main design, adjusted or fitted, and the actions for it */
+@Composable
+private fun ShapeBar(layout: GamepadLayout, shape: ScreenShape, modifier: Modifier, onMakeMain: () -> Unit, onAutoFit: () -> Unit) {
+    val isMain = layout.mainShape == shape
+    val adjusted = shape in layout.shapes
+    var status = "Auto-fitted for ${shape.displayName}"
+    if (adjusted) {
+        status = "Adjusted for ${shape.displayName}"
+    }
+    if (isMain) {
+        status = "Main design · ${shape.displayName}"
+    }
+    var note = "Changes here only apply to ${shape.displayName}"
+    if (isMain) {
+        note = "Other screen shapes fit themselves to this one"
+    }
+    layout.mainShape?.takeIf { !isMain }?.let { note = "$note · main design: ${it.displayName}" }
+    Surface(
+        color = Color(0xEE1E1E2B),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, Color(0xFF3C3E54)),
+        modifier = modifier
+    ) {
+        Row(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column {
+                Text(status, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Text(note, color = Color(0xFFB0B0C0), fontSize = 9.sp)
+            }
+            if (!isMain) {
+                EditorChip("Make main design", Color(0xFF3A3A50), Color(0xFFFFD54F), onMakeMain)
+            }
+            if (adjusted) {
+                EditorChip("Reset to auto-fit", Color(0xFF3A3A50), Color.White, onAutoFit)
+            }
+        }
+    }
+}
+
 @Composable
 private fun HandleBadge(color: Color, modifier: Modifier, content: @Composable BoxScope.() -> Unit) {
     Box(
@@ -277,7 +398,7 @@ private fun HandleBadge(color: Color, modifier: Modifier, content: @Composable B
 }
 
 @Composable
-private fun EditorChip(label: String, bg: Color, fg: Color, onClick: () -> Unit) {
+internal fun EditorChip(label: String, bg: Color, fg: Color, onClick: () -> Unit) {
     Surface(color = bg, shape = RoundedCornerShape(12.dp), modifier = Modifier.clickable(onClick = onClick)) {
         Text(label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
     }
@@ -316,44 +437,119 @@ internal fun ModalShell(
 }
 
 @Composable
-private fun ModeOptionCards(selected: TouchInputMode, subtitle: (TouchInputMode) -> String, onSelect: (TouchInputMode) -> Unit) {
-    Text("Interaction Mode", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+private fun ModeOptionCards(
+    selected: TouchInputMode,
+    subtitle: (TouchInputMode) -> String,
+    title: (TouchInputMode) -> String = { it.displayName },
+    onSelect: (TouchInputMode) -> Unit
+) = OptionCards("Interaction Mode", TouchInputMode.entries, selected, title, subtitle, onSelect = onSelect)
+
+/** One card per option, side by side; [picture] draws something above each card's title */
+@Composable
+internal fun <T> OptionCards(
+    heading: String,
+    options: List<T>,
+    selected: T,
+    title: (T) -> String,
+    subtitle: (T) -> String,
+    picture: (@Composable (option: T, on: Boolean) -> Unit)? = null,
+    onSelect: (T) -> Unit
+) {
+    Text(heading, color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        TouchInputMode.entries.forEach { mode ->
-            val on = selected == mode
+        options.forEach { option ->
+            val on = selected == option
             Surface(
                 color = if (on) Color(0xFF2979FF) else Color(0xFF2E2E3E),
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, if (on) Color(0xFF82B1FF) else Color(0xFF45455D)),
-                modifier = Modifier.weight(1f).clickable { onSelect(mode) }
+                modifier = Modifier.weight(1f).clickable { onSelect(option) }
             ) {
-                Column(Modifier.padding(8.dp)) {
-                    Text(mode.displayName, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    Text(subtitle(mode), color = Color(0xFFD0D0E0), fontSize = 10.sp)
+                Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    picture?.invoke(option, on)
+                    Text(title(option), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(subtitle(option), color = Color(0xFFD0D0E0), fontSize = 10.sp)
                 }
             }
         }
     }
 }
 
+/** Response curve for widgets with analog values (sticks, sliding triggers) */
 @Composable
-private fun RatioSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
+private fun CurveSettings(draft: WidgetConfig, onChange: (WidgetConfig) -> Unit) {
+    OptionCards("Response Curve", AnalogCurve.entries, draft.curve, { it.displayName }, { it.description }, { curve, on -> CurveGraph(draft.copy(curve = curve)::analogOutput, on) }) {
+        onChange(draft.copy(curve = it))
+    }
+    if (draft.curve != AnalogCurve.CURVE) {
+        return
+    }
+    RatioSlider("Full at", draft.curveReach, WidgetConfig.CURVE_REACH_RANGE) { onChange(draft.copy(curveReach = it).clamped()) }
+    Text("How far you push before it sends 100%", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+    val exponent = (draft.curveExponent * 10f).roundToInt() / 10f
+    RatioSlider("Exponent", draft.curveExponent, WidgetConfig.CURVE_EXPONENT_RANGE, "$exponent") { onChange(draft.copy(curveExponent = it).clamped()) }
+    Text("The curve's shape: 1 is straight, 2 is squared (finer center), below 1 rises quickly", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+}
+
+/** The curve as a graph: how far the stick is pushed (left to right) against what it sends (bottom to top) */
+@Composable
+private fun CurveGraph(output: (Float) -> Float, on: Boolean) {
+    Canvas(Modifier.fillMaxWidth().height(40.dp)) {
+        val w = size.width
+        val h = size.height
+        drawLine(Color.White.copy(alpha = 0.18f), Offset(0f, h), Offset(w, h), 1.dp.toPx())
+        drawLine(Color.White.copy(alpha = 0.18f), Offset(0f, 0f), Offset(0f, h), 1.dp.toPx())
+        drawLine(Color.White.copy(alpha = 0.12f), Offset(0f, h), Offset(w, 0f), 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
+        val path = Path().apply {
+            moveTo(0f, h)
+            for (i in 1..40) {
+                val t = i / 40f
+                lineTo(t * w, h - output(t) * h)
+            }
+        }
+        drawPath(path, if (on) Color.White else Color(0xFF82B1FF), style = Stroke(2.dp.toPx()))
+    }
+}
+
+@Composable
+internal fun RatioSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    valueText: String = "${(value * 100).roundToInt()}%",
+    onChange: (Float) -> Unit
+) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = Color.LightGray, fontSize = 11.sp, modifier = Modifier.width(58.dp))
         Slider(value = value, onValueChange = onChange, valueRange = range, modifier = Modifier.weight(1f).height(26.dp))
-        Text("${(value * 100).toInt()}%", color = Color.White, fontSize = 11.sp)
+        Text(valueText, color = Color.White, fontSize = 11.sp)
+    }
+}
+
+/** Deadzone and 2-clicks & hold action, shared by every widget with glide gestures */
+@Composable
+private fun GlideSettings(draft: WidgetConfig, macros: List<Macro>, onChange: (WidgetConfig) -> Unit, onPickDoubleTap: () -> Unit) {
+    RatioSlider("Deadzone", draft.deadzone, 0f..WidgetConfig.MAX_DEADZONE) { onChange(draft.copy(deadzone = it).clamped()) }
+    Text("How far to move before an input registers", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+    Text("2-Clicks & Hold Action", color = Color(0xFFFFD54F), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    Text("Tap, then tap again and hold to press this input; it stays pressed while you keep sliding.", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+    OutlinedButton(onClick = onPickDoubleTap, modifier = Modifier.fillMaxWidth()) {
+        Text(draft.doubleTapAction?.displayName(macros) ?: "None (Disabled)", color = Color.White, fontSize = 12.sp)
     }
 }
 
 @Composable
 fun WidgetConfigDialog(
     widget: WidgetConfig,
+    macros: List<Macro>,
+    onSaveMacro: (Macro) -> Unit,
     onDismiss: () -> Unit,
     onSave: (WidgetConfig) -> Unit,
     onDelete: () -> Unit
 ) {
     var draft by remember(widget) { mutableStateOf(widget) }
-    var pickingSlot by remember { mutableStateOf<PadSlot?>(null) }
+    // Which of the widget's buttons (pad button, D-pad direction, slider end) is being assigned
+    var pickingSlot by remember { mutableStateOf<Int?>(null) }
     var pickingSingle by remember { mutableStateOf(false) }
     var pickingDbl by remember { mutableStateOf(false) }
 
@@ -373,65 +569,36 @@ fun WidgetConfigDialog(
                                 }
                                 draft = draft.copy(shape = s, widthRatio = nextW).clamped()
                             },
-                            label = { Text(s.displayName, fontSize = 11.sp) }
+                            label = { Text(s.displayName, fontSize = 11.sp) },
+                            colors = chipColors
                         )
                     }
                 }
                 Text("Assigned Button", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 OutlinedButton(onClick = { pickingSingle = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text(draft.input?.displayName ?: "Select Input", color = Color.White, fontSize = 12.sp)
+                    Text(draft.input?.displayName(macros) ?: "Select Input", color = Color.White, fontSize = 12.sp)
                 }
-                OutlinedTextField(draft.label, { draft = draft.copy(label = it) }, label = { Text("Centered Label (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(draft.label, { draft = draft.copy(label = it) }, label = { Text("Centered Label (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
             }
 
-            WidgetType.FOUR_BUTTON, WidgetType.DPAD -> {
+            WidgetType.BUTTON_PAD -> {
                 ModeOptionCards(draft.mode, { it.description }) { draft = draft.copy(mode = it) }
-                if (draft.type == WidgetType.DPAD) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (draft.eightWay) Color(0xFF1F3354) else Color(0xFF2B2C3C))
-                            .border(1.dp, if (draft.eightWay) Color(0xFF82B1FF) else Color(0xFF45455D), RoundedCornerShape(10.dp))
-                            .clickable { draft = draft.copy(eightWay = !draft.eightWay) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text("8 Directions", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            Text("8 equal zones; diagonals press 2 inputs", color = Color(0xFFB0B0C0), fontSize = 10.sp)
-                        }
-                        Switch(
-                            checked = draft.eightWay,
-                            onCheckedChange = { draft = draft.copy(eightWay = it) }
-                        )
-                    }
-                }
-                if (draft.mode == TouchInputMode.GLIDE) {
-                    RatioSlider("Deadzone", draft.deadzone, 0f..WidgetConfig.MAX_DEADZONE) { draft = draft.copy(deadzone = it).clamped() }
-                    Text("Glide: how far to slide before a direction registers", color = Color(0xFFB0B0C0), fontSize = 10.sp)
-                    Text("2-Clicks & Hold Action", color = Color(0xFFFFD54F), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Tap, then tap again and hold to press this input; slide while holding to add a direction.", color = Color(0xFFB0B0C0), fontSize = 10.sp)
-                    OutlinedButton(onClick = { pickingDbl = true }, modifier = Modifier.fillMaxWidth()) {
-                        Text(draft.doubleTapAction?.displayName ?: "None (Disabled)", color = Color.White, fontSize = 12.sp)
-                    }
-                }
-                Text(
-                    if (draft.type == WidgetType.FOUR_BUTTON) "Assign 1 to 4 Buttons" else "Directional Slots (Max 2 Neighbor Inputs)",
-                    color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+                SectionTitle("Buttons")
+                ButtonPadPreview(
+                    draft,
+                    macros,
+                    onPick = { pickingSlot = it },
+                    onRotate = { steps -> draft = draft.copy(rotation = draft.rotation + steps * WidgetConfig.rotationStep(draft.buttons.size)).clamped() },
+                    onCount = { count -> draft = withButtonCount(draft, count) }
                 )
-                listOf(PadSlot.TOP to "Top", PadSlot.RIGHT to "Right", PadSlot.BOTTOM to "Bottom", PadSlot.LEFT to "Left").forEach { (slot, title) ->
-                    val assigned = draft.slots.get(slot)
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Color(0xFF2B2C3C)).clickable { pickingSlot = slot }.padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(title, color = Color(0xFFB0B0C0), fontSize = 12.sp)
-                        Text(assigned?.displayName ?: "Empty (Unassigned)", color = if (assigned != null) Color.White else Color.Gray, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
+                draft.buttons.forEachIndexed { i, input -> InputRow(slotTitle(draft, i), input?.displayName(macros)) { pickingSlot = i } }
+            }
+
+            WidgetType.DPAD -> {
+                ModeOptionCards(draft.mode, { it.description }) { draft = draft.copy(mode = it) }
+                SwitchRow("8 Directions", "8 equal zones; diagonals press 2 inputs", draft.eightWay) { draft = draft.copy(eightWay = it) }
+                SectionTitle("Directions (max 2 neighbours at once)")
+                draft.buttons.forEachIndexed { i, input -> InputRow(slotTitle(draft, i), input?.displayName(macros)) { pickingSlot = i } }
             }
 
             WidgetType.ANALOG_STICK -> {
@@ -444,37 +611,75 @@ fun WidgetConfigDialog(
                                 val autoLbl = if (draft.label in listOf("", "LS", "RS")) (if (side == StickSide.LEFT) "LS" else "RS") else draft.label
                                 draft = draft.copy(stickSide = side, label = autoLbl)
                             },
-                            label = { Text(side.displayName, fontSize = 11.sp) }
+                            label = { Text(side.displayName, fontSize = 11.sp) },
+                            colors = chipColors
                         )
                     }
                 }
-                OutlinedTextField(draft.label, { draft = draft.copy(label = it) }, label = { Text("Stick Label") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Text("2-Clicks & Hold Action", color = Color(0xFFFFD54F), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                Text("Double-tap and hold on the stick to activate this button while still aiming/moving.", color = Color(0xFFB0B0C0), fontSize = 10.sp)
-                OutlinedButton(onClick = { pickingDbl = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text(draft.doubleTapAction?.displayName ?: "None (Disabled)", color = Color.White, fontSize = 12.sp)
-                }
+                OutlinedTextField(draft.label, { draft = draft.copy(label = it) }, label = { Text("Stick Label") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                ModeOptionCards(
+                    draft.mode,
+                    subtitle = { if (it == TouchInputMode.GLIDE) "The stick centers wherever your thumb lands" else "The stick's center stays where it's drawn" },
+                    title = { if (it == TouchInputMode.GLIDE) "Glide" else "Fixed" }
+                ) { draft = draft.copy(mode = it) }
             }
 
-            WidgetType.SHOULDER_GROUP -> {
-                Text("Side", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ShoulderSideConfig.entries.forEach { s ->
-                        FilterChip(selected = draft.shoulderSide == s, onClick = { draft = draft.copy(shoulderSide = s) }, label = { Text(s.displayName, fontSize = 11.sp) })
+            WidgetType.TWO_WAY_SLIDER -> {
+                SectionTitle("Inputs")
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SLIDER_PRESETS.forEach { pair ->
+                        FilterChip(
+                            selected = draft.buttons == pair,
+                            onClick = { draft = draft.copy(buttons = pair) },
+                            label = { Text(pair.joinToString(" / ") { it.shortLabel(macros) }, fontSize = 11.sp) },
+                            colors = chipColors
+                        )
                     }
                 }
-                ModeOptionCards(draft.mode, { if (it == TouchInputMode.GLIDE) "Slide inward for bumper, outward for analog 0–100% trigger" else "Tap half directly (digital 0/1)" }) {
+                draft.buttons.forEachIndexed { i, input -> InputRow(slotTitle(draft, i), input?.displayName(macros)) { pickingSlot = i } }
+                SectionTitle("Layout")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(false to "Side by side", true to "Stacked").forEach { (vertical, name) ->
+                        FilterChip(
+                            selected = draft.vertical == vertical,
+                            onClick = {
+                                if (draft.vertical != vertical) {
+                                    // Turn the widget a quarter: its long side follows the inputs
+                                    draft = draft.copy(vertical = vertical, widthRatio = draft.heightRatio, heightRatio = draft.widthRatio).clamped()
+                                }
+                            },
+                            label = { Text(name, fontSize = 11.sp) },
+                            colors = chipColors
+                        )
+                    }
+                }
+                ModeOptionCards(draft.mode, { if (it == TouchInputMode.GLIDE) "Slide toward an end to press it; triggers pull 0–100%" else "Tap a half to press it" }) {
                     draft = draft.copy(mode = it)
                 }
             }
         }
 
+        if (draft.hasAnalogOutput()) {
+            CurveSettings(draft) { draft = it }
+        }
+
+        var toggleHint = "A tap keeps the button pressed until the next tap releases it"
+        if (draft.holdsLastValue()) {
+            toggleHint = "What you leave pressed (a stick's tilt, a trigger's %) stays until the next touch"
+        }
+        SwitchRow("Toggle", toggleHint, draft.toggle) { draft = draft.copy(toggle = it) }
+
+        if (draft.usesGlideGestures()) {
+            GlideSettings(draft, macros, { draft = it }) { pickingDbl = true }
+        }
+
         Text("Size", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        val (widthRange, heightRange) = draft.sizeRanges()
         if (draft.keepsSquareAspect()) {
-            RatioSlider("Scale", draft.heightRatio, 0.08f..0.85f) { draft = draft.copy(widthRatio = it, heightRatio = it).clamped() }
+            RatioSlider("Scale", draft.heightRatio, heightRange) { draft = draft.copy(widthRatio = it, heightRatio = it).clamped() }
         } else {
-            RatioSlider("Width", draft.widthRatio, 0.10f..1.35f) { draft = draft.copy(widthRatio = it).clamped() }
-            RatioSlider("Height", draft.heightRatio, 0.08f..0.45f) { draft = draft.copy(heightRatio = it).clamped() }
+            RatioSlider("Width", draft.widthRatio, widthRange) { draft = draft.copy(widthRatio = it).clamped() }
+            RatioSlider("Height", draft.heightRatio, heightRange) { draft = draft.copy(heightRatio = it).clamped() }
         }
 
         Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
@@ -491,10 +696,11 @@ fun WidgetConfigDialog(
     }
 
     if (pickingSingle) {
-        InputPickerDialog("Select Button Input", false, draft.input, { pickingSingle = false }) { chosen ->
+        ActionPickerDialog("Select Button Input", false, draft.input, macros, onSaveMacro, { pickingSingle = false }) { chosen ->
             if (chosen != null) {
-                val prev = draft.input?.shortLabel ?: ""
-                val lbl = if (draft.label.isBlank() || draft.label == prev) chosen.shortLabel else draft.label
+                // The label follows the input (or macro name) unless it was changed by hand
+                val prev = draft.input?.shortLabel(macros) ?: ""
+                val lbl = if (draft.label.isBlank() || draft.label == prev) chosen.shortLabel(macros) else draft.label
                 draft = draft.copy(input = chosen, label = lbl)
             }
             pickingSingle = false
@@ -502,22 +708,138 @@ fun WidgetConfigDialog(
     }
 
     if (pickingDbl) {
-        InputPickerDialog("2-Clicks & Hold Action", true, draft.doubleTapAction, { pickingDbl = false }) {
+        ActionPickerDialog("2-Clicks & Hold Action", true, draft.doubleTapAction, macros, onSaveMacro, { pickingDbl = false }) {
             draft = draft.copy(doubleTapAction = it); pickingDbl = false
         }
     }
 
     pickingSlot?.let { slot ->
-        InputPickerDialog(
-            "Assign ${slot.name.lowercase().replaceFirstChar { it.uppercase() }} Slot",
-            allowNone = draft.slots.assignedCount() > 1 || draft.slots.get(slot) == null,
-            current = draft.slots.get(slot),
+        // Only D-pad directions may be left empty, as long as one stays assigned
+        val others = draft.buttons.filterIndexed { i, input -> i != slot && input != null }
+        ActionPickerDialog(
+            "Assign ${slotTitle(draft, slot)}",
+            allowNone = draft.type == WidgetType.DPAD && others.isNotEmpty(),
+            current = draft.buttons[slot],
+            macros = macros,
+            onSaveMacro = onSaveMacro,
             onDismiss = { pickingSlot = null }
         ) { chosen ->
-            val upd = draft.slots.withSlot(slot, chosen)
-            if (upd.assignedCount() >= 1) draft = draft.copy(slots = upd)
+            draft = draft.copy(buttons = draft.buttons.mapIndexed { i, input -> if (i == slot) chosen else input })
             pickingSlot = null
         }
+    }
+}
+
+private val SLIDER_PRESETS = listOf(
+    listOf(GamepadInput.LT, GamepadInput.LB),
+    listOf(GamepadInput.RB, GamepadInput.RT),
+    listOf(GamepadInput.LT, GamepadInput.RT),
+    listOf(GamepadInput.LB, GamepadInput.RB)
+).map { pair -> pair.map { it.action } }
+
+private fun slotTitle(widget: WidgetConfig, index: Int): String = when (widget.type) {
+    WidgetType.DPAD -> listOf("Up", "Right", "Down", "Left")[index]
+    WidgetType.TWO_WAY_SLIDER -> {
+        if (widget.vertical) {
+            return listOf("Top end", "Bottom end")[index]
+        }
+        listOf("Left end", "Right end")[index]
+    }
+    else -> "Button ${index + 1}"
+}
+
+/** A button pad with one more (the next unused input) or one fewer button; the rotation snaps to the new steps */
+private fun withButtonCount(widget: WidgetConfig, count: Int): WidgetConfig {
+    var buttons = widget.buttons.take(count)
+    while (buttons.size < count) {
+        buttons = buttons + GamepadInput.entries.first { it.action !in buttons }.action
+    }
+    val step = WidgetConfig.rotationStep(count)
+    return widget.copy(buttons = buttons, rotation = (widget.rotation / step).roundToInt() * step).clamped()
+}
+
+@Composable
+private fun SwitchRow(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (checked) Color(0xFF1F3354) else Color(0xFF2B2C3C))
+            .border(1.dp, if (checked) Color(0xFF82B1FF) else Color(0xFF45455D), RoundedCornerShape(10.dp))
+            .clickable { onChange(!checked) }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, color = Color(0xFFB0B0C0), fontSize = 10.sp)
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+internal fun SectionTitle(text: String) {
+    Text(text, color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+}
+
+@Composable
+private fun InputRow(title: String, assigned: String?, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Color(0xFF2B2C3C)).clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, color = Color(0xFFB0B0C0), fontSize = 12.sp)
+        Text(assigned ?: "Empty (Unassigned)", color = if (assigned != null) Color.White else Color.Gray, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+private fun degrees(value: Float): String {
+    if (value % 1f == 0f) {
+        return "${value.toInt()}°"
+    }
+    return "${(value * 10f).roundToInt() / 10f}°"
+}
+
+/** The pad as it will look: tap a button to change it, turn it in steps, add or remove buttons */
+@Composable
+private fun ButtonPadPreview(widget: WidgetConfig, macros: List<Macro>, onPick: (Int) -> Unit, onRotate: (Int) -> Unit, onCount: (Int) -> Unit) {
+    val count = widget.buttons.size
+    val angle = degrees(widget.rotation)
+    val step = degrees(WidgetConfig.rotationStep(count))
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (count > 1) {
+                EditorChip("−$step", Color(0xFF3A3A50), Color.White) { onRotate(-1) }
+            }
+            Box(
+                Modifier.size(150.dp).pointerInput(widget.buttons, widget.rotation) {
+                    detectTapGestures { pos ->
+                        val c = size.width / 2f
+                        PadSlices.nearest(pos.x - c, pos.y - c, widget.buttons, widget.rotation, 0f)?.let(onPick)
+                    }
+                }
+            ) {
+                CompositionLocalProvider(LocalMacros provides macros) {
+                    RenderGamepadWidget(widget, 150.dp, 150.dp, enabled = false) {}
+                }
+            }
+            if (count > 1) {
+                EditorChip("+$step", Color(0xFF3A3A50), Color.White) { onRotate(1) }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (count > 1) {
+                EditorChip("−", Color(0xFF3A3A50), Color.White) { onCount(count - 1) }
+            }
+            Text("$count ${if (count == 1) "button" else "buttons"} · $angle", color = Color.White, fontSize = 12.sp)
+            if (count < WidgetConfig.MAX_PAD_BUTTONS) {
+                EditorChip("+", Color(0xFF3A3A50), Color.White) { onCount(count + 1) }
+            }
+        }
+        Text("Tap a button in the circle to change it", color = Color(0xFFB0B0C0), fontSize = 10.sp)
     }
 }
 
@@ -532,21 +854,10 @@ fun InputPickerDialog(
     ModalShell(title, onDismiss = onDismiss, scrollable = false) {
         LazyColumn(modifier = Modifier.heightIn(max = 310.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (allowNone) {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(if (current == null) Color(0xFF2979FF) else Color(0xFF2B2C3C)).clickable { onSelect(null) }.padding(horizontal = 10.dp, vertical = 8.dp)
-                    ) { Text("None (Unassigned)", color = Color.White, fontSize = 12.sp) }
-                }
+                item { PickerRow("None (Unassigned)", "", Color.White, current == null) { onSelect(null) } }
             }
             items(GamepadInput.entries) { item ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(if (item == current) Color(0xFF2979FF) else Color(0xFF2B2C3C)).clickable { onSelect(item) }.padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(item.displayName, color = Color.White, fontSize = 12.sp)
-                    Text(item.shortLabel, color = Color(item.defaultColorHex), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                }
+                PickerRow(item.displayName, item.shortLabel, Color(item.defaultColorHex), item == current) { onSelect(item) }
             }
         }
     }
@@ -738,7 +1049,7 @@ fun LayoutManagerDialog(
             title = { Text("New Layout", color = Color.White) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(name, { name = it }, label = { Text("Layout Name (e.g. FPS, Racing)") }, singleLine = true)
+                    OutlinedTextField(name, { name = it }, label = { Text("Layout Name (e.g. FPS, Racing)") }, singleLine = true, colors = fieldColors)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = blank, onCheckedChange = { blank = it })
                         Text("Start with blank screen", color = Color.LightGray, fontSize = 12.sp)
@@ -761,7 +1072,7 @@ fun LayoutManagerDialog(
             onDismissRequest = { renaming = null },
             containerColor = Color(0xFF22222E),
             title = { Text("Rename Layout", color = Color.White) },
-            text = { OutlinedTextField(newName, { newName = it }, label = { Text("Layout Name") }, singleLine = true) },
+            text = { OutlinedTextField(newName, { newName = it }, label = { Text("Layout Name") }, singleLine = true, colors = fieldColors) },
             confirmButton = { Button(onClick = { repository.renameLayout(target.id, newName); renaming = null }) { Text("Rename") } },
             dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } }
         )

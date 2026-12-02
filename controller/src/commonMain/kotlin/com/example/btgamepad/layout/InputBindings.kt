@@ -104,7 +104,7 @@ enum class ShakeDirection(val id: String, val displayName: String) {
 data class ShakeBinding(
     val direction: ShakeDirection = ShakeDirection.ANY,
     val threshold: Float = 18f,
-    val input: GamepadInput = GamepadInput.A
+    val input: Action = GamepadInput.A.action
 ) {
     fun toJson(): JsonObject = buildJsonObject {
         put("direction", direction.id); put("threshold", threshold); put("input", input.id)
@@ -112,7 +112,7 @@ data class ShakeBinding(
 
     companion object {
         fun fromJson(obj: JsonObject): ShakeBinding? {
-            val input = GamepadInput.fromId(obj.str("input")) ?: return null
+            val input = Action.fromId(obj.str("input")) ?: return null
             return ShakeBinding(ShakeDirection.fromId(obj.str("direction")), obj.num("threshold") ?: 18f, input)
         }
     }
@@ -128,11 +128,12 @@ enum class KeyAction(val id: String, val displayName: String) {
     }
 }
 
-// key: platform key name, e.g. VOLUME_UP, A, SPACE. action: a GamepadInput id or a KeyAction id
+// key: platform key name, e.g. VOLUME_UP, A, SPACE. action: an [Action] id (an input or a macro) or a KeyAction id
 data class KeyBinding(val key: String, val action: String) {
-    val input: GamepadInput? get() = GamepadInput.fromId(action)
+    val press: Action? get() = Action.fromId(action)
     val keyAction: KeyAction? get() = KeyAction.fromId(action)
-    val actionName: String get() = input?.displayName ?: keyAction?.displayName ?: action
+
+    fun actionName(macros: List<Macro>): String = press?.displayName(macros) ?: keyAction?.displayName ?: action
 
     fun toJson(): JsonObject = buildJsonObject { put("key", key); put("action", action) }
 

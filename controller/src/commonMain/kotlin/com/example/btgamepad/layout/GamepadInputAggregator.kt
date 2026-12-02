@@ -14,8 +14,40 @@ data class WidgetInputContribution(
     val lt: Float = 0f,
     val rt: Float = 0f,
     // A finger is on the widget even if it sends nothing yet (stick inside its deadzone)
-    val touched: Boolean = false
+    val touched: Boolean = false,
+    // Macros held down: each one starts playing when it's first pressed
+    val macros: Set<String> = emptySet()
 ) {
+    /** Adds an action pressed by [amount]: its input (see the other [plus]), or its macro while pressed at all */
+    fun plus(action: Action?, amount: Float): WidgetInputContribution {
+        if (amount <= 0f || action == null) {
+            return this
+        }
+        if (action is Action.PlayMacro) {
+            return copy(macros = macros + action.macroId)
+        }
+        return plus(action.input, amount)
+    }
+
+    fun plus(action: Action?, pressed: Boolean): WidgetInputContribution = plus(action, if (pressed) 1f else 0f)
+
+    /** Adds [input] (a widget's 2-clicks & hold action, triggers included) while [pressed] */
+    fun plus(input: GamepadInput?, pressed: Boolean): WidgetInputContribution = plus(input, if (pressed) 1f else 0f)
+
+    /** Adds [input] pressed by [amount] (0..1): how far a trigger is pulled; any other input is simply pressed */
+    fun plus(input: GamepadInput?, amount: Float): WidgetInputContribution {
+        if (amount <= 0f || input == null) {
+            return this
+        }
+        if (input.isLeftTrigger) {
+            return copy(lt = maxOf(lt, amount))
+        }
+        if (input.isRightTrigger) {
+            return copy(rt = maxOf(rt, amount))
+        }
+        return copy(buttonsMask = buttonsMask or input.buttonMask)
+    }
+
     companion object {
         fun fromInputs(inputs: Collection<GamepadInput>): WidgetInputContribution {
             var mask = 0
@@ -33,10 +65,10 @@ data class WidgetInputContribution(
             return WidgetInputContribution(buttonsMask = mask, lt = lt, rt = rt)
         }
 
-        fun fromSingleInput(input: GamepadInput?, pressed: Boolean): WidgetInputContribution {
-            if (!pressed || input == null) return WidgetInputContribution()
-            return fromInputs(listOf(input))
-        }
+        fun fromSingleInput(input: GamepadInput?, pressed: Boolean): WidgetInputContribution = WidgetInputContribution().plus(input, pressed)
+
+        fun fromActions(actions: Collection<Action>): WidgetInputContribution =
+            actions.fold(WidgetInputContribution()) { contribution, action -> contribution.plus(action, 1f) }
     }
 }
 
@@ -49,6 +81,8 @@ data class AggregatedGamepadState(
     val lt: Float = 0f,
     val rt: Float = 0f
 ) {
+    fun isPressed(action: Action?): Boolean = isPressed(action.input)
+
     fun isPressed(input: GamepadInput?): Boolean = when {
         input == null -> false
         input.isLeftTrigger -> lt > 0f
@@ -68,6 +102,8 @@ class GamepadInputAggregator(
     private val onStateChanged: (AggregatedGamepadState) -> Unit
 ) {
     private val contributions = linkedMapOf<String, WidgetInputContribution>()
+    // Plays a macro the moment something presses it (see [MacroPlayer])
+    var onMacroPress: (macroId: String) -> Unit = {}
     // What the widgets highlight, so presses from keys, gyro or shake show up too
     private val _state = MutableStateFlow(AggregatedGamepadState())
     val state: StateFlow<AggregatedGamepadState> = _state.asStateFlow()
@@ -82,6 +118,7 @@ class GamepadInputAggregator(
         if (isNewPress(previous, contribution)) {
             onPress()
         }
+        (contribution.macros - previous.macros).forEach { onMacroPress(it) }
         recomputeAndDispatch()
     }
 
@@ -92,6 +129,9 @@ class GamepadInputAggregator(
             return true
         }
         if (next.buttonsMask != 0 && next.buttonsMask != previous.buttonsMask) {
+            return true
+        }
+        if ((next.macros - previous.macros).isNotEmpty()) {
             return true
         }
         return (next.lt > 0f && previous.lt == 0f) || (next.rt > 0f && previous.rt == 0f)

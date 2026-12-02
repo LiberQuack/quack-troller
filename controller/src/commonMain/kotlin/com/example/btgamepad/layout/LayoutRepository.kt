@@ -110,7 +110,7 @@ class LayoutRepository(private val store: LayoutStore) {
     fun resetLayoutToDefault(layoutId: String) {
         val current = _document.value
         val updated = current.layouts.map {
-            if (it.id == layoutId) it.copy(widgets = DefaultLayouts.defaultWidgets()) else it
+            if (it.id == layoutId) it.copy(widgets = DefaultLayouts.defaultWidgets(), mainShape = null, design = null, shapes = emptyMap()) else it
         }
         saveDocumentInternal(current.copy(layouts = updated))
     }
@@ -153,16 +153,37 @@ class LayoutRepository(private val store: LayoutStore) {
         saveDocumentInternal(current.copy(layouts = updated))
     }
 
-    fun deleteWidget(layoutId: String, widgetId: String) {
+    fun deleteWidget(layoutId: String, widgetId: String) = updateLayout(layoutId) { it.withoutWidget(widgetId) }
+
+    /** Widgets edited on a [shape] screen of [canvas] dp (see [withEdits]) */
+    fun saveShapeEdits(layoutId: String, shape: ScreenShape, widgets: List<WidgetConfig>, canvas: DesignSize) =
+        updateLayout(layoutId) { it.withEdits(shape, widgets, canvas) }
+
+    fun makeMainDesign(layoutId: String, shape: ScreenShape, shown: List<WidgetConfig>, canvas: DesignSize) =
+        updateLayout(layoutId) { it.asMainDesign(shape, shown, canvas) }
+
+    /** Drops what was adjusted on [shape] screens: they fit the main design again */
+    fun autoFitShape(layoutId: String, shape: ScreenShape) = updateLayout(layoutId) { it.copy(shapes = it.shapes - shape) }
+
+    /** Adds a macro to the shared library, or updates the one with its id */
+    fun saveMacro(macro: Macro) {
         val current = _document.value
-        val updated = current.layouts.map { layout ->
-            if (layout.id == layoutId) {
-                layout.copy(widgets = layout.widgets.filterNot { it.id == widgetId })
-            } else {
-                layout
-            }
+        var macros = current.macros.map { if (it.id == macro.id) macro else it }
+        if (current.macros.none { it.id == macro.id }) {
+            macros = macros + macro
         }
-        saveDocumentInternal(current.copy(layouts = updated))
+        saveDocumentInternal(current.copy(macros = macros))
+    }
+
+    /** Buttons still assigned to it do nothing until reassigned */
+    fun deleteMacro(macroId: String) {
+        val current = _document.value
+        saveDocumentInternal(current.copy(macros = current.macros.filterNot { it.id == macroId }))
+    }
+
+    private fun updateLayout(layoutId: String, change: (GamepadLayout) -> GamepadLayout) {
+        val current = _document.value
+        saveDocumentInternal(current.copy(layouts = current.layouts.map { if (it.id == layoutId) change(it) else it }))
     }
 
     companion object

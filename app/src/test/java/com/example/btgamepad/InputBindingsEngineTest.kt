@@ -100,7 +100,7 @@ class InputBindingsEngineTest {
 
     @Test
     fun shakePressesBoundInput() {
-        engine.bindings = InputBindings(shakes = listOf(ShakeBinding(ShakeDirection.LEFT_RIGHT, 15f, GamepadInput.B)))
+        engine.bindings = InputBindings(shakes = listOf(ShakeBinding(ShakeDirection.LEFT_RIGHT, 15f, GamepadInput.B.action)))
 
         engine.onMotion(wheel(0.0, linear = Vec3(0f, 25f, 0f)))
         assertEquals(0, state.buttons)
@@ -115,7 +115,7 @@ class InputBindingsEngineTest {
             keys = listOf(KeyBinding("VOLUME_UP", "A"), KeyBinding("CAMERA", KeyAction.GYRO_RECENTER.id)),
             gyro = GyroConfig(mode = GyroMode.RATE, roll = AxisTarget.NONE, yaw = AxisTarget.RIGHT_X, range = 240f, invertYaw = true,
                 activation = GyroActivation.TOGGLE),
-            shakes = listOf(ShakeBinding(ShakeDirection.UP_DOWN, 22f, GamepadInput.Y))
+            shakes = listOf(ShakeBinding(ShakeDirection.UP_DOWN, 22f, GamepadInput.Y.action))
         )
         val layout = GamepadLayout("l1", "Racing", emptyList(), bindings)
         val doc = LayoutsDocument(activeLayoutId = "l1", updatedAt = 1L, layouts = listOf(layout))

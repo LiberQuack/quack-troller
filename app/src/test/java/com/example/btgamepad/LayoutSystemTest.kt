@@ -14,25 +14,24 @@ class LayoutSystemTest {
         val byId = widgets.associateBy { it.id }
         assertEquals(WidgetType.SINGLE_BUTTON, byId["w_view"]?.type)
         assertEquals(ButtonShape.RECTANGLE, byId["w_view"]?.shape)
-        assertEquals(GamepadInput.VIEW, byId["w_view"]?.input)
+        assertEquals(GamepadInput.VIEW.action, byId["w_view"]?.input)
 
-        assertEquals(WidgetType.SHOULDER_GROUP, byId["w_l_shoulder"]?.type)
-        assertEquals(ShoulderSideConfig.LEFT, byId["w_l_shoulder"]?.shoulderSide)
+        assertEquals(WidgetType.TWO_WAY_SLIDER, byId["w_l_shoulder"]?.type)
+        assertEquals(listOf(GamepadInput.LT, GamepadInput.LB).map { it.action }, byId["w_l_shoulder"]?.buttons)
+        assertEquals(listOf(GamepadInput.RB, GamepadInput.RT).map { it.action }, byId["w_r_shoulder"]?.buttons)
         assertEquals(TouchInputMode.GLIDE, byId["w_l_shoulder"]?.mode)
 
         assertEquals(WidgetType.DPAD, byId["w_dpad"]?.type)
-        assertEquals(GamepadInput.DPAD_UP, byId["w_dpad"]?.slots?.top)
+        assertEquals(GamepadInput.DPAD_UP.action, byId["w_dpad"]?.buttons?.first())
         assertFalse(byId["w_dpad"]!!.eightWay)
 
         assertEquals(WidgetType.ANALOG_STICK, byId["w_ls"]?.type)
-        assertEquals(GamepadInput.L3, byId["w_ls"]?.doubleTapAction)
-        assertEquals(GamepadInput.R3, byId["w_rs"]?.doubleTapAction)
+        assertEquals(GamepadInput.L3.action, byId["w_ls"]?.doubleTapAction)
+        assertEquals(GamepadInput.R3.action, byId["w_rs"]?.doubleTapAction)
 
-        assertEquals(WidgetType.FOUR_BUTTON, byId["w_abxy"]?.type)
-        assertEquals(GamepadInput.Y, byId["w_abxy"]?.slots?.top)
-        assertEquals(GamepadInput.B, byId["w_abxy"]?.slots?.right)
-        assertEquals(GamepadInput.A, byId["w_abxy"]?.slots?.bottom)
-        assertEquals(GamepadInput.X, byId["w_abxy"]?.slots?.left)
+        assertEquals(WidgetType.BUTTON_PAD, byId["w_abxy"]?.type)
+        assertEquals(listOf(GamepadInput.Y, GamepadInput.B, GamepadInput.A, GamepadInput.X).map { it.action }, byId["w_abxy"]?.buttons)
+        assertEquals(0f, byId["w_abxy"]!!.rotation, 0.0001f)
     }
 
     @Test
@@ -67,21 +66,67 @@ class LayoutSystemTest {
         assertEquals(0.12f, rectBtn.heightRatio, 0.0001f)
     }
 
+    // Straight-line directions in screen coordinates
+    private val up = 0f to -10f
+    private val right = 10f to 0f
+    private val down = 0f to 10f
+    private val left = -10f to 0f
+
+    private fun towards(degrees: Float): Pair<Float, Float> {
+        val rad = Math.toRadians(degrees.toDouble())
+        return (10 * Math.sin(rad)).toFloat() to (-10 * Math.cos(rad)).toFloat()
+    }
+
+    private fun slice(direction: Pair<Float, Float>, count: Int, rotation: Float): Int? =
+        PadSlices.nearest(direction.first, direction.second, List(count) { GamepadInput.A }, rotation, 0f)
+
     @Test
-    fun fourSlotConfigSupportsPartialButtonsAndModes() {
-        val slots = FourSlotConfig(top = GamepadInput.Y, bottom = GamepadInput.A)
-        assertEquals(2, slots.assignedCount())
-        assertEquals(GamepadInput.Y, slots.get(PadSlot.TOP))
-        assertNull(slots.get(PadSlot.LEFT))
+    fun buttonPadSlicesFollowCountAndRotation() {
+        // 4 buttons start at the top, clockwise: Y B A X
+        assertEquals(0, slice(up, 4, 0f))
+        assertEquals(1, slice(right, 4, 0f))
+        assertEquals(3, slice(left, 4, 0f))
+        // 2 buttons: top/bottom, or left/right after one 90° step
+        assertEquals(90f, WidgetConfig.rotationStep(2), 0.0001f)
+        assertEquals(1, slice(down, 2, 0f))
+        assertEquals(0, slice(right, 2, 90f))
+        assertEquals(1, slice(left, 2, 90f))
+        // 5 buttons turn in 36° steps; one step puts a gap straight up, between the first and last buttons
+        assertEquals(36f, WidgetConfig.rotationStep(5), 0.0001f)
+        assertEquals(0, slice(towards(30f), 5, 36f))
+        assertEquals(4, slice(towards(330f), 5, 36f))
+        assertEquals(1, slice(towards(108f), 5, 36f))
+        // 8 buttons: one every 45°
+        assertEquals(2, slice(right, 8, 0f))
+        assertEquals(22.5f, WidgetConfig.rotationStep(8), 0.0001f)
+        // Inside the deadzone nothing is pressed
+        assertNull(PadSlices.nearest(1f, 1f, List(4) { GamepadInput.A }, 0f, 5f))
+    }
 
-        val updated = slots.withSlot(PadSlot.RIGHT, GamepadInput.RT)
-        assertEquals(3, updated.assignedCount())
-        assertEquals(GamepadInput.RT, updated.get(PadSlot.RIGHT))
+    @Test
+    fun dpadDirectionsNeverPressOppositesTogether() {
+        val dpad = List<GamepadInput?>(4) { GamepadInput.DPAD_UP }
+        assertEquals(listOf(0, 1), PadSlices.eightWay(10f, -10f, dpad, 0f))
+        assertEquals(listOf(3, 0), PadSlices.eightWay(-10f, -10f, dpad, 0f))
+        val pressed = mutableListOf(0)
+        PadSlices.addDpadDirection(pressed, 2)
+        assertEquals(listOf(2), pressed)
+        PadSlices.addDpadDirection(pressed, 1)
+        PadSlices.addDpadDirection(pressed, 3)
+        assertEquals(listOf(2, 3), pressed)
+    }
 
-        assertEquals(TouchInputMode.TAP, TouchInputMode.fromId("simple"))
-        assertEquals(TouchInputMode.TAP, TouchInputMode.fromId("tap"))
-        assertEquals(TouchInputMode.GLIDE, TouchInputMode.fromId("drag"))
-        assertEquals(TouchInputMode.GLIDE, TouchInputMode.fromId("glide"))
+    @Test
+    fun widgetsAndLayoutsThisVersionCantReadAreDropped() {
+        val unknown = """{"activeLayoutId":"l","layouts":[{"version":${GamepadLayout.VERSION},"id":"l","name":"L","widgets":[{"type":"four_button"},{"type":"single_button","id":"b"}]}]}"""
+        assertEquals(listOf("b"), LayoutsDocument.fromJsonString(unknown)!!.layouts.single().widgets.map { it.id })
+        val tooMany = WidgetConfig("p", WidgetType.BUTTON_PAD, 0.5f, 0.5f, 0.5f, 0.5f, buttons = List(9) { GamepadInput.A.action })
+        assertFalse(tooMany.isValid())
+        assertFalse(WidgetConfig("s", WidgetType.TWO_WAY_SLIDER, 0.5f, 0.5f, 0.5f, 0.2f, buttons = listOf(GamepadInput.LT).map { it.action }).isValid())
+
+        // A layout from an older version is ignored; the document falls back to the default layout
+        val old = """{"activeLayoutId":"old","layouts":[{"id":"old","name":"Old","widgets":[]}]}"""
+        assertEquals(listOf(LayoutsDocument.DEFAULT_LAYOUT_ID), LayoutsDocument.fromJsonString(old)!!.layouts.map { it.id })
     }
 
     @Test
@@ -315,5 +360,127 @@ class LayoutSystemTest {
             assertTrue(widget.heightRatio > 0f)
             assertTrue(widget.effectiveLabel().isNotBlank())
         }
+    }
+
+    private fun onlyWidget(json: String): WidgetConfig = LayoutsDocument.fromJsonString(json)!!.layouts.single().widgets.single()
+
+    @Test
+    fun verticalSliderPersistsAndClampsItsLongSide() {
+        val shoulder = WidgetConfig("t", WidgetType.TWO_WAY_SLIDER, 0.5f, 0.5f, 0.3f, 1.0f, buttons = listOf(GamepadInput.LT, GamepadInput.RT).map { it.action }, vertical = true).clamped()
+        assertEquals(1.0f, shoulder.heightRatio, 0.0001f)
+        assertEquals(0.3f, shoulder.widthRatio, 0.0001f)
+        assertEquals(0.45f, shoulder.copy(vertical = false).clamped().heightRatio, 0.0001f)
+
+        val doc = LayoutsDocument(activeLayoutId = "l", layouts = listOf(GamepadLayout("l", "L", listOf(shoulder))))
+        val parsed = onlyWidget(doc.toJsonString())
+        assertTrue(parsed.vertical)
+        assertEquals(listOf(GamepadInput.LT, GamepadInput.RT).map { it.action }, parsed.buttons)
+    }
+
+    @Test
+    fun glideGesturesFollowTheMode() {
+        val pad = DefaultLayouts.createTemplateWidget(WidgetType.DPAD).copy(doubleTapAction = GamepadInput.A.action)
+        assertEquals(GamepadInput.A.action, pad.activeDoubleTap)
+        assertNull(pad.copy(mode = TouchInputMode.TAP).activeDoubleTap)
+
+        val shoulder = DefaultLayouts.createTemplateWidget(WidgetType.TWO_WAY_SLIDER)
+        assertTrue(shoulder.usesGlideGestures())
+        assertFalse(shoulder.copy(mode = TouchInputMode.TAP).usesGlideGestures())
+
+        // Sticks have the deadzone and the 2-clicks action in both modes
+        val stick = DefaultLayouts.createTemplateWidget(WidgetType.ANALOG_STICK)
+        assertEquals(TouchInputMode.TAP, stick.mode)
+        assertEquals(GamepadInput.R3.action, stick.activeDoubleTap)
+        assertFalse(DefaultLayouts.createTemplateWidget(WidgetType.SINGLE_BUTTON).usesGlideGestures())
+    }
+
+    @Test
+    fun doubleTapActionAddsToWhatTheWidgetSends() {
+        val bumper = WidgetInputContribution.fromSingleInput(GamepadInput.LB, true)
+        val both = bumper.plus(GamepadInput.A, true)
+        assertEquals(GamepadInput.LB.buttonMask or GamepadInput.A.buttonMask, both.buttonsMask)
+        assertEquals(bumper, bumper.plus(GamepadInput.A, false))
+
+        val trigger = WidgetInputContribution(lt = 0.4f).plus(GamepadInput.LT, true)
+        assertEquals(1f, trigger.lt, 0.0001f)
+    }
+
+    @Test
+    fun sliderEndsPressByHowFarTheyArePulled() {
+        // Two triggers on one slider are both analog
+        val triggers = WidgetInputContribution().plus(GamepadInput.LT, 0.4f).plus(GamepadInput.RT, 0.7f)
+        assertEquals(0.4f, triggers.lt, 0.0001f)
+        assertEquals(0.7f, triggers.rt, 0.0001f)
+        // Any other input is simply pressed
+        assertEquals(GamepadInput.LB.buttonMask, WidgetInputContribution().plus(GamepadInput.LB, 0.3f).buttonsMask)
+        assertEquals(WidgetInputContribution(), WidgetInputContribution().plus(GamepadInput.LB, 0f))
+    }
+
+    @Test
+    fun buttonPadPersistsItsButtonsAndRotation() {
+        val pad = WidgetConfig("p", WidgetType.BUTTON_PAD, 0.5f, 0.5f, 0.5f, 0.5f, buttons = listOf(GamepadInput.A, GamepadInput.B, GamepadInput.X, GamepadInput.Y, GamepadInput.LB).map { it.action }, rotation = 396f).clamped()
+        assertEquals(36f, pad.rotation, 0.0001f)
+        val doc = LayoutsDocument(activeLayoutId = "l", layouts = listOf(GamepadLayout("l", "L", listOf(pad))))
+        assertEquals(pad, onlyWidget(doc.toJsonString()))
+    }
+
+    @Test
+    fun toggleTapsLatchAndRelease() {
+        // A tap latches, the next tap on it releases; others stay latched
+        assertEquals(listOf(0), PadSlices.toggled(emptyList(), listOf(0), false))
+        assertEquals(listOf(2), PadSlices.toggled(listOf(0, 2), listOf(0), false))
+        assertEquals(emptyList<Int>(), PadSlices.toggled(listOf(1), listOf(1), false))
+        // A D-pad never latches opposites: latching down releases up
+        assertEquals(listOf(2), PadSlices.toggled(listOf(0), listOf(2), true))
+        // An 8-way diagonal tap latches both directions, and a second one releases both
+        assertEquals(listOf(0, 1), PadSlices.toggled(emptyList(), listOf(0, 1), true))
+        assertEquals(emptyList<Int>(), PadSlices.toggled(listOf(0, 1), listOf(0, 1), true))
+    }
+
+    @Test
+    fun toggleLatchesInTapModeAndHoldsWhenSliding() {
+        val pad = DefaultLayouts.createTemplateWidget(WidgetType.BUTTON_PAD).copy(toggle = true)
+        assertFalse(pad.holdsLastValue())
+        assertTrue(pad.copy(mode = TouchInputMode.GLIDE).holdsLastValue())
+        assertTrue(DefaultLayouts.createTemplateWidget(WidgetType.ANALOG_STICK).holdsLastValue())
+        assertFalse(DefaultLayouts.createTemplateWidget(WidgetType.SINGLE_BUTTON).holdsLastValue())
+
+        val doc = LayoutsDocument(activeLayoutId = "l", layouts = listOf(GamepadLayout("l", "L", listOf(pad))))
+        assertTrue(onlyWidget(doc.toJsonString()).toggle)
+    }
+
+    @Test
+    fun curvesApplyToSticksAndSlidingTriggers() {
+        assertTrue(DefaultLayouts.createTemplateWidget(WidgetType.ANALOG_STICK).hasAnalogOutput())
+        val slider = DefaultLayouts.createTemplateWidget(WidgetType.TWO_WAY_SLIDER)
+        assertTrue(slider.hasAnalogOutput())
+        assertFalse(slider.copy(mode = TouchInputMode.TAP).hasAnalogOutput())
+        assertFalse(slider.copy(buttons = listOf(GamepadInput.LB, GamepadInput.RB).map { it.action }).hasAnalogOutput())
+        assertFalse(DefaultLayouts.createTemplateWidget(WidgetType.BUTTON_PAD).hasAnalogOutput())
+    }
+
+    @Test
+    fun stickCurvesShapeTheOutput() {
+        val stick = DefaultLayouts.createTemplateWidget(WidgetType.ANALOG_STICK)
+        assertEquals(AnalogCurve.LINEAR, stick.curve)
+        assertEquals(0.5f, stick.analogOutput(0.5f), 0.0001f)
+
+        // Curve: full output at 25% by default, squared on the way there, then held at 100%
+        val curve = stick.copy(curve = AnalogCurve.CURVE)
+        assertEquals(0.25f, curve.analogOutput(0.125f), 0.0001f)
+        assertEquals(1f, curve.analogOutput(0.25f), 0.0001f)
+        assertEquals(1f, curve.analogOutput(0.8f), 0.0001f)
+        // Exponent 1 is a straight shortened line; full at the edge with exponent 2 is plain squared
+        assertEquals(0.5f, curve.copy(curveExponent = 1f).analogOutput(0.125f), 0.0001f)
+        assertEquals(0.25f, curve.copy(curveReach = 1f).analogOutput(0.5f), 0.0001f)
+        // Below 1 it rises quickly
+        assertEquals(0.5f, curve.copy(curveReach = 1f, curveExponent = 0.5f).analogOutput(0.25f), 0.0001f)
+        assertEquals(WidgetConfig.CURVE_EXPONENT_RANGE.endInclusive, curve.copy(curveExponent = 9f).clamped().curveExponent, 0.0001f)
+
+        val doc = LayoutsDocument(activeLayoutId = "l", layouts = listOf(GamepadLayout("l", "L", listOf(curve.copy(curveExponent = 3f, curveReach = 0.4f)))))
+        val parsed = onlyWidget(doc.toJsonString())
+        assertEquals(AnalogCurve.CURVE, parsed.curve)
+        assertEquals(3f, parsed.curveExponent, 0.0001f)
+        assertEquals(0.4f, parsed.curveReach, 0.0001f)
     }
 }

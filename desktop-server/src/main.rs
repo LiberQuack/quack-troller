@@ -19,7 +19,7 @@ use axum::{
 };
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
-use layouts::{default_layouts_path, delete_layout, load_layouts, save_layouts, upsert_layout};
+use layouts::{default_layouts_path, delete_layout, delete_macro, load_layouts, save_layouts, upsert_layout, upsert_macro};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -366,13 +366,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// commit_layout / delete_layout from a device: changes that one layout in the shared document, saves it and
 /// pushes it to every device. Holds the lock throughout so simultaneous commits don't lose each other.
 async fn apply_layout_message(state: &AppState, ctrl: &WsControlMessage) -> bool {
-    if !matches!(ctrl.msg_type.as_str(), "commit_layout" | "delete_layout") {
+    if !matches!(ctrl.msg_type.as_str(), "commit_layout" | "delete_layout" | "commit_macro" | "delete_macro") {
         return false;
     }
     let mut doc = state.layouts.write().await;
+    let id = ctrl.data["id"].as_str().unwrap_or("");
     let next = match ctrl.msg_type.as_str() {
         "commit_layout" => upsert_layout(&doc, ctrl.data.clone()),
-        _ => delete_layout(&doc, ctrl.data["id"].as_str().unwrap_or("")),
+        "delete_layout" => delete_layout(&doc, id),
+        "commit_macro" => upsert_macro(&doc, ctrl.data.clone()),
+        _ => delete_macro(&doc, id),
     };
     if let Err(e) = save_layouts(&state.layouts_path, &next) {
         warn!("Failed to save layouts to {}: {}", state.layouts_path.display(), e);

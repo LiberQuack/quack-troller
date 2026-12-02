@@ -3,17 +3,19 @@ package com.example.btgamepad.layout
 import com.example.btgamepad.XboxButtons
 import com.example.btgamepad.nowMs
 import com.example.btgamepad.randomId
+import kotlin.math.pow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
-// Lenient readers: saved layouts may come from older versions or the other client
+// Lenient readers: a missing or mistyped value takes its default
 internal fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 internal fun JsonObject.float(key: String, default: Float): Float = (this[key] as? JsonPrimitive)?.floatOrNull ?: default
 internal fun JsonObject.bool(key: String, default: Boolean = false): Boolean = (this[key] as? JsonPrimitive)?.booleanOrNull ?: default
@@ -56,21 +58,20 @@ enum class GamepadInput(
 
 enum class WidgetType(val id: String, val displayName: String, val description: String) {
     SINGLE_BUTTON("single_button", "1-Button", "Single button (circle, square, or rectangle)"),
-    FOUR_BUTTON("four_button", "4-Button Pad", "Cluster of 1 to 4 assignable buttons"),
+    BUTTON_PAD("button_pad", "Button Pad", "1 to 8 assignable buttons around a circle"),
     DPAD("dpad", "D-Pad", "4-way directional pad (max 2 adjacent inputs)"),
     ANALOG_STICK("analog_stick", "Analog Stick", "Thumbstick with customizable 2-clicks & hold"),
-    SHOULDER_GROUP("shoulder_group", "Trigger / Bumper", "Grouped LT/LB or RB/RT with analog glide");
+    TWO_WAY_SLIDER("two_way_slider", "Two-Way Slider", "Two inputs, one at each end; triggers pull 0–100%");
 
     companion object {
-        fun fromId(id: String?): WidgetType =
-            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: SINGLE_BUTTON
+        fun fromId(id: String?): WidgetType? = entries.firstOrNull { it.id == id }
     }
 }
 
 enum class ButtonShape(val id: String, val displayName: String) {
     CIRCLE("circle", "Circle"), SQUARE("square", "Square"), RECTANGLE("rectangle", "Rectangle");
     companion object {
-        fun fromId(id: String?): ButtonShape = entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: CIRCLE
+        fun fromId(id: String?): ButtonShape = entries.firstOrNull { it.id == id } ?: CIRCLE
     }
 }
 
@@ -78,59 +79,33 @@ enum class TouchInputMode(val id: String, val displayName: String, val descripti
     TAP("tap", "Tap", "Direct press on each button zone"),
     GLIDE("glide", "Glide", "Touch & slide from dynamic pivot");
     companion object {
-        fun fromId(id: String?): TouchInputMode = when (id?.lowercase()) {
-            "tap", "simple" -> TAP
-            else -> GLIDE
-        }
+        fun fromId(id: String?): TouchInputMode? = entries.firstOrNull { it.id == id }
     }
 }
 
 enum class StickSide(val id: String, val displayName: String) {
     LEFT("left", "Left Stick (LS)"), RIGHT("right", "Right Stick (RS)");
     companion object {
-        fun fromId(id: String?): StickSide = entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: LEFT
+        fun fromId(id: String?): StickSide = entries.firstOrNull { it.id == id } ?: LEFT
     }
 }
 
-enum class ShoulderSideConfig(val id: String, val displayName: String) {
-    LEFT("left", "Left (LT / LB)"), RIGHT("right", "Right (RB / RT)");
-    companion object {
-        fun fromId(id: String?): ShoulderSideConfig = entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: LEFT
-    }
-}
+/** How far a stick is pushed (0..1) turns into how much it sends */
+enum class AnalogCurve(val id: String, val displayName: String, val description: String) {
+    LINEAR("linear", "Linear", "Sends exactly how far it's pushed"),
+    CURVE("curve", "Curve", "Choose where it reaches full output and how it gets there");
 
-enum class PadSlot { TOP, RIGHT, BOTTOM, LEFT }
-
-data class FourSlotConfig(
-    val top: GamepadInput? = null,
-    val right: GamepadInput? = null,
-    val bottom: GamepadInput? = null,
-    val left: GamepadInput? = null
-) {
-    fun get(slot: PadSlot): GamepadInput? = when (slot) {
-        PadSlot.TOP -> top; PadSlot.RIGHT -> right; PadSlot.BOTTOM -> bottom; PadSlot.LEFT -> left
-    }
-
-    fun withSlot(slot: PadSlot, input: GamepadInput?): FourSlotConfig = when (slot) {
-        PadSlot.TOP -> copy(top = input); PadSlot.RIGHT -> copy(right = input)
-        PadSlot.BOTTOM -> copy(bottom = input); PadSlot.LEFT -> copy(left = input)
-    }
-
-    fun assignedCount(): Int = listOfNotNull(top, right, bottom, left).size
-
-    fun toJson(): JsonObject = buildJsonObject {
-        put("top", top?.id)
-        put("right", right?.id)
-        put("bottom", bottom?.id)
-        put("left", left?.id)
+    /**
+     * Curve: full output once pushed [reach] of the way, shaped as a power curve by [exponent] (1 = straight,
+     * 2 = squared for a finer center, below 1 rises quickly).
+     */
+    fun apply(amount: Float, reach: Float, exponent: Float): Float = when (this) {
+        LINEAR -> amount
+        CURVE -> (amount / reach).coerceAtMost(1f).pow(exponent)
     }
 
     companion object {
-        fun fromJson(obj: JsonObject?): FourSlotConfig {
-            if (obj == null) return FourSlotConfig()
-            val opt = { k: String -> GamepadInput.fromId(obj.str(k)) }
-            return FourSlotConfig(opt("top"), opt("right"), opt("bottom"), opt("left"))
-        }
+        fun fromId(id: String?): AnalogCurve = entries.firstOrNull { it.id == id } ?: LINEAR
     }
 }
 
@@ -144,41 +119,91 @@ data class WidgetConfig(
     val shape: ButtonShape = ButtonShape.CIRCLE,
     val mode: TouchInputMode = TouchInputMode.GLIDE,
     val label: String = "",
-    val input: GamepadInput? = GamepadInput.A,
-    val slots: FourSlotConfig = FourSlotConfig(GamepadInput.Y, GamepadInput.B, GamepadInput.A, GamepadInput.X),
+    val input: Action? = GamepadInput.A.action,
+    // Button pad: 1 to 8, clockwise from [rotation] degrees (0 = straight up). D-pad: up, right, down, left (any
+    // may be empty). Two-way slider: its left (top when vertical) and right (bottom) ends.
+    val buttons: List<Action?> = emptyList(),
+    val rotation: Float = 0f,
     val stickSide: StickSide = StickSide.LEFT,
-    val doubleTapAction: GamepadInput? = null,
-    val shoulderSide: ShoulderSideConfig = ShoulderSideConfig.LEFT,
+    val doubleTapAction: Action? = null,
     val eightWay: Boolean = false,
-    // Glide mode (D-pad, 4 buttons): how far, as a fraction of the widget's radius, a finger must slide from where it landed
-    val deadzone: Float = DEFAULT_DEADZONE
+    // How far, as a fraction of the widget's radius (half its length for a slider), a finger must move
+    val deadzone: Float = DEFAULT_DEADZONE,
+    // Two-way slider stacked top to bottom instead of side by side
+    val vertical: Boolean = false,
+    // Tap mode: a tap latches a button until the next tap; sliding: what was left pressed stays until the next touch
+    val toggle: Boolean = false,
+    // Response of analog values (sticks, sliding triggers), and the curve's settings
+    val curve: AnalogCurve = AnalogCurve.LINEAR,
+    val curveReach: Float = DEFAULT_CURVE_REACH,
+    val curveExponent: Float = DEFAULT_CURVE_EXPONENT
 ) {
+    fun analogOutput(amount: Float): Float = curve.apply(amount, curveReach, curveExponent)
+
+    /** Toggle in tap mode latches each button; when sliding (glide, sticks) it holds whatever was left pressed */
+    fun holdsLastValue(): Boolean = type == WidgetType.ANALOG_STICK || (type != WidgetType.SINGLE_BUTTON && mode == TouchInputMode.GLIDE)
+
+    /** Sends values between 0 and 1 (a stick, or a sliding trigger), so the response curve applies */
+    fun hasAnalogOutput(): Boolean = type == WidgetType.ANALOG_STICK ||
+        (type == WidgetType.TWO_WAY_SLIDER && mode == TouchInputMode.GLIDE && buttons.any { it.input?.isLeftTrigger == true || it.input?.isRightTrigger == true })
+
+    /** Deadzone and 2-clicks & hold action: glide widgets have them, and sticks in both modes */
+    fun usesGlideGestures(): Boolean = when (type) {
+        WidgetType.SINGLE_BUTTON -> false
+        WidgetType.ANALOG_STICK -> true
+        else -> mode == TouchInputMode.GLIDE
+    }
+
+    val activeDoubleTap: Action? get() = doubleTapAction.takeIf { usesGlideGestures() }
+
+    fun isValid(): Boolean = when (type) {
+        WidgetType.BUTTON_PAD -> buttons.size in 1..MAX_PAD_BUTTONS && buttons.none { it == null }
+        WidgetType.DPAD -> buttons.size == 4 && buttons.any { it != null }
+        WidgetType.TWO_WAY_SLIDER -> buttons.size == 2 && buttons.none { it == null }
+        else -> true
+    }
+
+    /** Allowed width and height ratios; widgets that keep a square aspect use the height range for both */
+    fun sizeRanges(): Pair<ClosedFloatingPointRange<Float>, ClosedFloatingPointRange<Float>> {
+        val long = 0.10f..1.35f
+        return when (type) {
+            WidgetType.SINGLE_BUTTON -> long to 0.08f..0.45f
+            WidgetType.TWO_WAY_SLIDER -> {
+                val short = 0.14f..0.45f
+                if (vertical) {
+                    return short to long
+                }
+                long to short
+            }
+            else -> 0.25f..0.85f to 0.25f..0.85f
+        }
+    }
+
     fun keepsSquareAspect(): Boolean = when (type) {
         WidgetType.SINGLE_BUTTON -> shape != ButtonShape.RECTANGLE
-        WidgetType.FOUR_BUTTON, WidgetType.DPAD, WidgetType.ANALOG_STICK -> true
-        WidgetType.SHOULDER_GROUP -> false
+        WidgetType.TWO_WAY_SLIDER -> false
+        else -> true
     }
 
     fun effectiveLabel(): String = when (type) {
-        WidgetType.SINGLE_BUTTON -> label.ifBlank { input?.shortLabel ?: "BTN" }
+        WidgetType.SINGLE_BUTTON -> label.ifBlank { input.input?.shortLabel ?: "BTN" }
         WidgetType.ANALOG_STICK -> label.ifBlank { if (stickSide == StickSide.LEFT) "LS" else "RS" }
-        WidgetType.FOUR_BUTTON -> label.ifBlank { "4-BTN" }
+        WidgetType.BUTTON_PAD -> label.ifBlank { "PAD" }
         WidgetType.DPAD -> label.ifBlank { "D-PAD" }
-        WidgetType.SHOULDER_GROUP -> if (shoulderSide == ShoulderSideConfig.LEFT) "LT / LB" else "RB / RT"
+        WidgetType.TWO_WAY_SLIDER -> buttons.joinToString(" / ") { it.input?.shortLabel ?: "Macro" }
     }
 
     fun clamped(): WidgetConfig {
-        val minH = when (type) {
-            WidgetType.SINGLE_BUTTON -> 0.08f
-            WidgetType.SHOULDER_GROUP -> 0.14f
-            else -> 0.25f
+        val (widthRange, heightRange) = sizeRanges()
+        val h = heightRatio.coerceIn(heightRange)
+        var w = widthRatio.coerceIn(widthRange)
+        if (keepsSquareAspect()) {
+            w = h
         }
-        val maxH = if (type == WidgetType.SINGLE_BUTTON || type == WidgetType.SHOULDER_GROUP) 0.45f else 0.85f
-        val h = heightRatio.coerceIn(minH, maxH)
-        val w = if (keepsSquareAspect()) h else widthRatio.coerceIn(0.10f, 1.35f)
         return copy(
             x = x.coerceIn(0f, 1f), y = y.coerceIn(0f, 1f), widthRatio = w, heightRatio = h,
-            deadzone = deadzone.coerceIn(0f, MAX_DEADZONE)
+            deadzone = deadzone.coerceIn(0f, MAX_DEADZONE), rotation = (rotation % 360f + 360f) % 360f,
+            curveReach = curveReach.coerceIn(CURVE_REACH_RANGE), curveExponent = curveExponent.coerceIn(CURVE_EXPONENT_RANGE)
         )
     }
 
@@ -188,26 +213,39 @@ data class WidgetConfig(
         put("widthRatio", widthRatio); put("heightRatio", heightRatio)
         put("shape", shape.id); put("mode", mode.id); put("label", label)
         put("input", input?.id)
-        put("slots", slots.toJson())
+        put("buttons", JsonArray(buttons.map { JsonPrimitive(it?.id) }))
+        put("rotation", rotation)
         put("stickSide", stickSide.id)
         put("doubleTapAction", doubleTapAction?.id)
-        put("shoulderSide", shoulderSide.id)
         put("eightWay", eightWay)
         put("deadzone", deadzone)
+        put("vertical", vertical)
+        put("toggle", toggle)
+        put("curve", curve.id)
+        put("curveReach", curveReach)
+        put("curveExponent", curveExponent)
     }
 
     companion object {
         const val DEFAULT_DEADZONE = 0.10f
         const val MAX_DEADZONE = 0.5f
+        const val MAX_PAD_BUTTONS = 8
+        const val DEFAULT_CURVE_REACH = 0.25f
+        const val DEFAULT_CURVE_EXPONENT = 2f
+        val CURVE_REACH_RANGE = 0.10f..1f
+        val CURVE_EXPONENT_RANGE = 0.5f..4f
 
-        fun fromJson(obj: JsonObject): WidgetConfig {
-            val type = WidgetType.fromId(obj.str("type"))
-            var defaultMode = "glide"
+        /** A button pad turns in half-button steps: a button or a gap straight up, then around the circle */
+        fun rotationStep(buttonCount: Int): Float = 180f / buttonCount.coerceAtLeast(1)
+
+        /** Null when it isn't a widget this version knows */
+        fun fromJson(obj: JsonObject): WidgetConfig? {
+            val type = WidgetType.fromId(obj.str("type")) ?: return null
+            var defaultMode = TouchInputMode.GLIDE
             if (type == WidgetType.SINGLE_BUTTON) {
-                defaultMode = "tap"
+                defaultMode = TouchInputMode.TAP
             }
-            val rawMode = obj.str("mode") ?: defaultMode
-            val legacy8Way = rawMode.lowercase() in setOf("8way", "eight_way", "8-way")
+            val buttons = (obj["buttons"] as? JsonArray).orEmpty().map { Action.fromId((it as? JsonPrimitive)?.contentOrNull) }
             return WidgetConfig(
                 id = obj.str("id") ?: randomId(8),
                 type = type,
@@ -216,16 +254,21 @@ data class WidgetConfig(
                 widthRatio = obj.float("widthRatio", 0.2f),
                 heightRatio = obj.float("heightRatio", 0.2f),
                 shape = ButtonShape.fromId(obj.str("shape")),
-                mode = TouchInputMode.fromId(rawMode),
+                mode = TouchInputMode.fromId(obj.str("mode")) ?: defaultMode,
                 label = obj.str("label") ?: "",
-                input = GamepadInput.fromId(obj.str("input")),
-                slots = FourSlotConfig.fromJson(obj.obj("slots")),
+                input = Action.fromId(obj.str("input")),
+                buttons = buttons,
+                rotation = obj.float("rotation", 0f),
                 stickSide = StickSide.fromId(obj.str("stickSide")),
-                doubleTapAction = GamepadInput.fromId(obj.str("doubleTapAction")),
-                shoulderSide = ShoulderSideConfig.fromId(obj.str("shoulderSide")),
-                eightWay = obj.bool("eightWay", legacy8Way),
-                deadzone = obj.float("deadzone", DEFAULT_DEADZONE)
-            ).clamped()
+                doubleTapAction = Action.fromId(obj.str("doubleTapAction")),
+                eightWay = obj.bool("eightWay"),
+                deadzone = obj.float("deadzone", DEFAULT_DEADZONE),
+                vertical = obj.bool("vertical"),
+                toggle = obj.bool("toggle"),
+                curve = AnalogCurve.fromId(obj.str("curve")),
+                curveReach = obj.float("curveReach", DEFAULT_CURVE_REACH),
+                curveExponent = obj.float("curveExponent", DEFAULT_CURVE_EXPONENT)
+            ).clamped().takeIf { it.isValid() }
         }
     }
 }
@@ -234,21 +277,54 @@ data class GamepadLayout(
     val id: String,
     val name: String,
     val widgets: List<WidgetConfig>,
-    val bindings: InputBindings = InputBindings()
+    val bindings: InputBindings = InputBindings(),
+    // The screen shape [widgets] are arranged for (none marked yet: every shape fits itself) and its canvas
+    val mainShape: ScreenShape? = null,
+    val design: DesignSize? = null,
+    // Positions and sizes adjusted on other shapes, by widget id
+    val shapes: Map<ScreenShape, Map<String, WidgetFrame>> = emptyMap()
 ) {
     fun toJson(): JsonObject = buildJsonObject {
+        put("version", VERSION)
         put("id", id); put("name", name)
         put("widgets", JsonArray(widgets.map { it.toJson() }))
         put("bindings", bindings.toJson())
+        put("mainShape", mainShape?.id)
+        design?.let { put("design", it.toJson()) }
+        put("shapes", buildJsonObject {
+            for ((shape, frames) in shapes) {
+                put(shape.id, JsonObject(frames.mapValues { it.value.toJson() }))
+            }
+        })
     }
 
     companion object {
-        fun fromJson(obj: JsonObject): GamepadLayout = GamepadLayout(
-            id = obj.str("id") ?: randomId(8),
-            name = obj.str("name") ?: "Layout",
-            widgets = obj.objects("widgets").map(WidgetConfig::fromJson),
-            bindings = InputBindings.fromJson(obj.obj("bindings"))
-        )
+        // Bumped on any change saved layouts can't be read with; layouts of other versions are dropped
+        const val VERSION = 2
+
+        fun isCurrent(obj: JsonObject): Boolean = obj.float("version", 0f).toInt() == VERSION
+
+        fun fromJson(obj: JsonObject): GamepadLayout {
+            val widgets = obj.objects("widgets").mapNotNull(WidgetConfig::fromJson)
+            val ids = widgets.map { it.id }.toSet()
+            val shapes = obj.obj("shapes").orEmpty().mapNotNull { (key, value) ->
+                val shape = ScreenShape.fromId(key) ?: return@mapNotNull null
+                val frames = (value as? JsonObject).orEmpty()
+                    .filterKeys { it in ids }
+                    .mapNotNull { (id, frame) -> (frame as? JsonObject)?.let { id to WidgetFrame.fromJson(it) } }
+                    .toMap()
+                shape to frames
+            }.toMap()
+            return GamepadLayout(
+                id = obj.str("id") ?: randomId(8),
+                name = obj.str("name") ?: "Layout",
+                widgets = widgets,
+                bindings = InputBindings.fromJson(obj.obj("bindings")),
+                mainShape = ScreenShape.fromId(obj.str("mainShape")),
+                design = DesignSize.fromJson(obj.obj("design")),
+                shapes = shapes
+            )
+        }
     }
 }
 
@@ -257,7 +333,9 @@ data class LayoutsDocument(
     val activeLayoutId: String = DEFAULT_LAYOUT_ID,
     val updatedAt: Long = nowMs(),
     val layouts: List<GamepadLayout> = listOf(DefaultLayouts.createDefaultLayout()),
-    val hapticScale: Float = DEFAULT_HAPTIC_SCALE
+    val hapticScale: Float = DEFAULT_HAPTIC_SCALE,
+    // Shared by every layout
+    val macros: List<Macro> = emptyList()
 ) {
     fun activeLayout(): GamepadLayout = layouts.firstOrNull { it.id == activeLayoutId } ?: layouts.first()
 
@@ -265,6 +343,7 @@ data class LayoutsDocument(
         put("version", version); put("activeLayoutId", activeLayoutId); put("updatedAt", updatedAt)
         put("layouts", JsonArray(layouts.map { it.toJson() }))
         put("hapticScale", hapticScale)
+        put("macros", JsonArray(macros.map { it.toJson() }))
     }
 
     fun toJsonString(): String = toJson().toString()
@@ -274,8 +353,17 @@ data class LayoutsDocument(
         const val DEFAULT_HAPTIC_SCALE = 4f
         const val MAX_HAPTIC_SCALE = 8f
 
+        /** Null when it holds no layouts this version can read */
+        fun fromJsonIfAny(obj: JsonObject): LayoutsDocument? {
+            if (obj.objects("layouts").none(GamepadLayout::isCurrent)) {
+                return null
+            }
+            return fromJson(obj)
+        }
+
         fun fromJson(obj: JsonObject): LayoutsDocument {
-            val layouts = obj.objects("layouts").map(GamepadLayout::fromJson).ifEmpty { listOf(DefaultLayouts.createDefaultLayout()) }
+            val layouts = obj.objects("layouts").filter(GamepadLayout::isCurrent).map(GamepadLayout::fromJson)
+                .ifEmpty { listOf(DefaultLayouts.createDefaultLayout()) }
             val requestedId = obj.str("activeLayoutId")
             val activeId = layouts.firstOrNull { it.id == requestedId }?.id ?: layouts.first().id
             return LayoutsDocument(
@@ -283,9 +371,12 @@ data class LayoutsDocument(
                 activeLayoutId = activeId,
                 updatedAt = (obj["updatedAt"] as? JsonPrimitive)?.longOrNull ?: nowMs(),
                 layouts = layouts,
-                hapticScale = obj.float("hapticScale", DEFAULT_HAPTIC_SCALE).coerceIn(0f, MAX_HAPTIC_SCALE)
+                hapticScale = obj.float("hapticScale", DEFAULT_HAPTIC_SCALE).coerceIn(0f, MAX_HAPTIC_SCALE),
+                macros = macrosOf(obj)
             )
         }
+
+        fun macrosOf(obj: JsonObject): List<Macro> = obj.objects("macros").mapNotNull(Macro::fromJson)
 
         fun fromJsonString(json: String): LayoutsDocument? {
             val obj = runCatching { Json.parseToJsonElement(json) }.getOrNull() as? JsonObject ?: return null
@@ -295,12 +386,14 @@ data class LayoutsDocument(
 }
 
 object DefaultLayouts {
-    private val dpadSlots = FourSlotConfig(GamepadInput.DPAD_UP, GamepadInput.DPAD_RIGHT, GamepadInput.DPAD_DOWN, GamepadInput.DPAD_LEFT)
-    private val abxySlots = FourSlotConfig(GamepadInput.Y, GamepadInput.B, GamepadInput.A, GamepadInput.X)
+    private val dpadButtons = listOf(GamepadInput.DPAD_UP, GamepadInput.DPAD_RIGHT, GamepadInput.DPAD_DOWN, GamepadInput.DPAD_LEFT).map { it.action }
+    private val abxy = listOf(GamepadInput.Y, GamepadInput.B, GamepadInput.A, GamepadInput.X).map { it.action }
+    private val leftShoulder = listOf(GamepadInput.LT, GamepadInput.LB).map { it.action }
+    private val rightShoulder = listOf(GamepadInput.RB, GamepadInput.RT).map { it.action }
 
     private fun topBtn(id: String, x: Float, w: Float, input: GamepadInput) = WidgetConfig(
         id = id, type = WidgetType.SINGLE_BUTTON, x = x, y = 0.01f, widthRatio = w, heightRatio = 0.095f,
-        shape = ButtonShape.RECTANGLE, mode = TouchInputMode.TAP, label = input.shortLabel, input = input
+        shape = ButtonShape.RECTANGLE, mode = TouchInputMode.TAP, label = input.shortLabel, input = input.action
     )
 
     fun defaultWidgets(): List<WidgetConfig> = listOf(
@@ -308,12 +401,12 @@ object DefaultLayouts {
         topBtn("w_guide", 0.455f, 0.15f, GamepadInput.GUIDE),
         topBtn("w_share", 0.545f, 0.16f, GamepadInput.SHARE),
         topBtn("w_menu", 0.63f, 0.16f, GamepadInput.MENU),
-        WidgetConfig("w_l_shoulder", WidgetType.SHOULDER_GROUP, 0.02f, 0.16f, 0.72f, 0.22f, mode = TouchInputMode.GLIDE, shoulderSide = ShoulderSideConfig.LEFT),
-        WidgetConfig("w_r_shoulder", WidgetType.SHOULDER_GROUP, 0.98f, 0.16f, 0.72f, 0.22f, mode = TouchInputMode.GLIDE, shoulderSide = ShoulderSideConfig.RIGHT),
-        WidgetConfig("w_dpad", WidgetType.DPAD, 0.02f, 0.84f, 0.53f, 0.53f, mode = TouchInputMode.GLIDE, slots = dpadSlots),
-        WidgetConfig("w_ls", WidgetType.ANALOG_STICK, 0.33f, 0.96f, 0.53f, 0.53f, label = "LS", stickSide = StickSide.LEFT, doubleTapAction = GamepadInput.L3),
-        WidgetConfig("w_rs", WidgetType.ANALOG_STICK, 0.67f, 0.96f, 0.53f, 0.53f, label = "RS", stickSide = StickSide.RIGHT, doubleTapAction = GamepadInput.R3),
-        WidgetConfig("w_abxy", WidgetType.FOUR_BUTTON, 0.98f, 0.84f, 0.53f, 0.53f, mode = TouchInputMode.GLIDE, slots = abxySlots)
+        WidgetConfig("w_l_shoulder", WidgetType.TWO_WAY_SLIDER, 0.02f, 0.16f, 0.72f, 0.22f, buttons = leftShoulder),
+        WidgetConfig("w_r_shoulder", WidgetType.TWO_WAY_SLIDER, 0.98f, 0.16f, 0.72f, 0.22f, buttons = rightShoulder),
+        WidgetConfig("w_dpad", WidgetType.DPAD, 0.02f, 0.84f, 0.53f, 0.53f, buttons = dpadButtons),
+        WidgetConfig("w_ls", WidgetType.ANALOG_STICK, 0.33f, 0.96f, 0.53f, 0.53f, mode = TouchInputMode.TAP, label = "LS", stickSide = StickSide.LEFT, doubleTapAction = GamepadInput.L3.action),
+        WidgetConfig("w_rs", WidgetType.ANALOG_STICK, 0.67f, 0.96f, 0.53f, 0.53f, mode = TouchInputMode.TAP, label = "RS", stickSide = StickSide.RIGHT, doubleTapAction = GamepadInput.R3.action),
+        WidgetConfig("w_abxy", WidgetType.BUTTON_PAD, 0.98f, 0.84f, 0.53f, 0.53f, buttons = abxy)
     )
 
     fun createDefaultLayout(id: String = LayoutsDocument.DEFAULT_LAYOUT_ID, name: String = "Default") =
@@ -325,11 +418,11 @@ object DefaultLayouts {
     fun createTemplateWidget(type: WidgetType): WidgetConfig {
         val id = "w_${randomId(6)}"
         return when (type) {
-            WidgetType.SINGLE_BUTTON -> WidgetConfig(id, type, 0.5f, 0.45f, 0.22f, 0.22f, ButtonShape.CIRCLE, TouchInputMode.TAP, "A", GamepadInput.A)
-            WidgetType.FOUR_BUTTON -> WidgetConfig(id, type, 0.5f, 0.5f, 0.50f, 0.50f, mode = TouchInputMode.TAP, slots = abxySlots)
-            WidgetType.DPAD -> WidgetConfig(id, type, 0.5f, 0.5f, 0.50f, 0.50f, mode = TouchInputMode.GLIDE, slots = dpadSlots)
-            WidgetType.ANALOG_STICK -> WidgetConfig(id, type, 0.5f, 0.5f, 0.52f, 0.52f, label = "RS", stickSide = StickSide.RIGHT, doubleTapAction = GamepadInput.R3)
-            WidgetType.SHOULDER_GROUP -> WidgetConfig(id, type, 0.5f, 0.35f, 0.70f, 0.22f, mode = TouchInputMode.GLIDE, shoulderSide = ShoulderSideConfig.RIGHT)
+            WidgetType.SINGLE_BUTTON -> WidgetConfig(id, type, 0.5f, 0.45f, 0.22f, 0.22f, ButtonShape.CIRCLE, TouchInputMode.TAP, "A", GamepadInput.A.action)
+            WidgetType.BUTTON_PAD -> WidgetConfig(id, type, 0.5f, 0.5f, 0.50f, 0.50f, mode = TouchInputMode.TAP, buttons = abxy)
+            WidgetType.DPAD -> WidgetConfig(id, type, 0.5f, 0.5f, 0.50f, 0.50f, buttons = dpadButtons)
+            WidgetType.ANALOG_STICK -> WidgetConfig(id, type, 0.5f, 0.5f, 0.52f, 0.52f, mode = TouchInputMode.TAP, label = "RS", stickSide = StickSide.RIGHT, doubleTapAction = GamepadInput.R3.action)
+            WidgetType.TWO_WAY_SLIDER -> WidgetConfig(id, type, 0.5f, 0.35f, 0.70f, 0.22f, buttons = rightShoulder)
         }
     }
 }

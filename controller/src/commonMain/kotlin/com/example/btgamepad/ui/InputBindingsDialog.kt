@@ -48,6 +48,8 @@ import com.example.btgamepad.layout.KeyAction
 import com.example.btgamepad.layout.KeyBinding
 import com.example.btgamepad.layout.LayoutRepository
 import com.example.btgamepad.layout.LocalInputEnvironment
+import com.example.btgamepad.layout.Macro
+import com.example.btgamepad.layout.displayName
 import com.example.btgamepad.layout.ShakeBinding
 import com.example.btgamepad.layout.ShakeDirection
 import kotlin.math.roundToInt
@@ -64,14 +66,14 @@ fun InputBindingsDialog(layout: GamepadLayout, repository: LayoutRepository, onD
     val save = { next: InputBindings -> repository.updateBindings(layout.id, next) }
 
     ModalShell("Keys & Motion: ${layout.name}", onDismiss = onDismiss) {
-        KeysSection(bindings.keys) { save(bindings.copy(keys = it)) }
+        KeysSection(bindings.keys, doc.macros, repository::saveMacro) { save(bindings.copy(keys = it)) }
         GyroSection(bindings.gyro) { save(bindings.copy(gyro = it)) }
-        ShakeSection(bindings.shakes) { save(bindings.copy(shakes = it)) }
+        ShakeSection(bindings.shakes, doc.macros, repository::saveMacro) { save(bindings.copy(shakes = it)) }
     }
 }
 
 @Composable
-private fun SectionTitle(text: String) {
+private fun Heading(text: String) {
     Text(text, color = Accent, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
 }
 
@@ -97,7 +99,7 @@ private fun ListRow(title: String, detail: String, onClick: () -> Unit, onRemove
 private fun <T> ChoiceChips(options: List<T>, selected: T, label: (T) -> String, onSelect: (T) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         options.forEach { option ->
-            FilterChip(selected = option == selected, onClick = { onSelect(option) }, label = { Text(label(option), fontSize = 11.sp) })
+            FilterChip(selected = option == selected, onClick = { onSelect(option) }, label = { Text(label(option), fontSize = 11.sp) }, colors = chipColors)
         }
     }
 }
@@ -112,7 +114,7 @@ private fun LabeledSlider(label: String, valueText: String, value: Float, range:
 }
 
 @Composable
-private fun KeysSection(keys: List<KeyBinding>, onChange: (List<KeyBinding>) -> Unit) {
+private fun KeysSection(keys: List<KeyBinding>, macros: List<Macro>, onSaveMacro: (Macro) -> Unit, onChange: (List<KeyBinding>) -> Unit) {
     val env = LocalInputEnvironment.current
     var capturing by remember { mutableStateOf(false) }
     var pendingKey by remember { mutableStateOf<String?>(null) }
@@ -120,10 +122,10 @@ private fun KeysSection(keys: List<KeyBinding>, onChange: (List<KeyBinding>) -> 
     // Stop capturing if the dialog closes while waiting for a key
     DisposableEffect(env) { onDispose { env?.engine?.keyCapture = null } }
 
-    SectionTitle("Physical keys")
+    Heading("Physical keys")
     env?.let { Note(it.keysNote) }
     keys.forEach { binding ->
-        ListRow(binding.key, binding.actionName, onClick = { pendingKey = binding.key }) {
+        ListRow(binding.key, binding.actionName(macros), onClick = { pendingKey = binding.key }) {
             onChange(keys.filterNot { it.key == binding.key })
         }
     }
@@ -155,7 +157,7 @@ private fun KeysSection(keys: List<KeyBinding>, onChange: (List<KeyBinding>) -> 
     }
 
     pendingKey?.let { key ->
-        KeyActionPicker(key, onDismiss = { pendingKey = null }) { action ->
+        KeyActionPicker(key, macros, onSaveMacro, onDismiss = { pendingKey = null }) { action ->
             onChange(keys.filterNot { it.key == key } + KeyBinding(key, action))
             pendingKey = null
         }
@@ -163,33 +165,26 @@ private fun KeysSection(keys: List<KeyBinding>, onChange: (List<KeyBinding>) -> 
 }
 
 @Composable
-private fun KeyActionPicker(key: String, onDismiss: () -> Unit, onSelect: (String) -> Unit) {
+private fun KeyActionPicker(key: String, macros: List<Macro>, onSaveMacro: (Macro) -> Unit, onDismiss: () -> Unit, onSelect: (String) -> Unit) {
+    var pickingAction by remember { mutableStateOf(false) }
     ModalShell("$key does...", onDismiss = onDismiss) {
         KeyAction.entries.forEach { action ->
-            PickerRow(action.displayName, "Gyro") { onSelect(action.id) }
+            PickerRow(action.displayName, "Gyro", Muted, false) { onSelect(action.id) }
         }
-        GamepadInput.entries.forEach { input ->
-            PickerRow(input.displayName, input.shortLabel) { onSelect(input.id) }
-        }
+        PickerRow("A gamepad input or a macro...", "", Muted, false) { pickingAction = true }
     }
-}
-
-@Composable
-private fun PickerRow(title: String, badge: String, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Color(0xFF2B2C3C))
-            .clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Text(title, color = Color.White, fontSize = 12.sp)
-        Text(badge, color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    if (pickingAction) {
+        ActionPickerDialog("$key presses", false, null, macros, onSaveMacro, { pickingAction = false }) { chosen ->
+            pickingAction = false
+            chosen?.let { onSelect(it.id) }
+        }
     }
 }
 
 @Composable
 private fun GyroSection(gyro: GyroConfig, onChange: (GyroConfig) -> Unit) {
     val env = LocalInputEnvironment.current
-    SectionTitle("Gyro")
+    Heading("Gyro")
     env?.motionUnavailableReason?.let { Note("Unavailable here: $it", Warning) }
     ChoiceChips(GyroMode.entries, gyro.mode, { it.displayName }) { onChange(gyro.copy(mode = it)) }
     Note(gyro.mode.description)
@@ -237,20 +232,20 @@ private fun AxisRow(label: String, target: AxisTarget, inverted: Boolean, onTarg
     if (picking) {
         ModalShell(label, onDismiss = { picking = false }) {
             AxisTarget.entries.forEach { option ->
-                PickerRow(option.displayName, if (option == target) "✓" else "") { onTarget(option); picking = false }
+                PickerRow(option.displayName, if (option == target) "✓" else "", Muted, false) { onTarget(option); picking = false }
             }
         }
     }
 }
 
 @Composable
-private fun ShakeSection(shakes: List<ShakeBinding>, onChange: (List<ShakeBinding>) -> Unit) {
+private fun ShakeSection(shakes: List<ShakeBinding>, macros: List<Macro>, onSaveMacro: (Macro) -> Unit, onChange: (List<ShakeBinding>) -> Unit) {
     val env = LocalInputEnvironment.current
     var editing by remember { mutableStateOf<Int?>(null) }
-    SectionTitle("Shake")
+    Heading("Shake")
     env?.motionUnavailableReason?.let { Note("Unavailable here: $it", Warning) }
     shakes.forEachIndexed { index, shake ->
-        ListRow(shake.input.displayName, "${shake.direction.displayName}, ${shake.threshold.roundToInt()} m/s²",
+        ListRow(shake.input.displayName(macros), "${shake.direction.displayName}, ${shake.threshold.roundToInt()} m/s²",
             onClick = { editing = index }) {
             onChange(shakes.filterIndexed { i, _ -> i != index })
         }
@@ -270,10 +265,10 @@ private fun ShakeSection(shakes: List<ShakeBinding>, onChange: (List<ShakeBindin
         LabeledSlider("Strength", "${shake.threshold.roundToInt()} m/s²", shake.threshold, 8f..40f) { update(shake.copy(threshold = it)) }
         Note("Lower = a gentler shake triggers it.")
         Text("Presses", color = Color.LightGray, fontSize = 11.sp)
-        OutlinedButton(onClick = { pickingInput = true }) { Text(shake.input.displayName, fontSize = 12.sp) }
+        OutlinedButton(onClick = { pickingInput = true }) { Text(shake.input.displayName(macros), fontSize = 12.sp) }
     }
     if (pickingInput) {
-        InputPickerDialog("Shake presses", false, shake.input, { pickingInput = false }) { chosen ->
+        ActionPickerDialog("Shake presses", false, shake.input, macros, onSaveMacro, { pickingInput = false }) { chosen ->
             chosen?.let { update(shake.copy(input = it)) }
             pickingInput = false
         }

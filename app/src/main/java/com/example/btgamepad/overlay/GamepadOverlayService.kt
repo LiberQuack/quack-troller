@@ -56,6 +56,7 @@ import com.example.btgamepad.PressHaptics
 import com.example.btgamepad.layout.*
 import com.example.btgamepad.service.GamepadUserService
 import com.example.btgamepad.ui.HapticScaleSlider
+import com.example.btgamepad.widgets.LocalMacros
 import com.example.btgamepad.widgets.RenderGamepadWidget
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -92,7 +93,10 @@ class GamepadOverlayService : Service() {
 
     private val pressHaptics by lazy { PressHaptics(this) }
     private val aggregator by lazy {
-        GamepadInputAggregator(onPress = pressHaptics::tick) { state -> sendReport(state.toReport()) }
+        GamepadInputAggregator(onPress = pressHaptics::tick) { state -> sendReport(state.toReport()) }.also { aggregator ->
+            val player = MacroPlayer(serviceScope, { layoutRepository.document.value.macros }, aggregator::updateWidget)
+            aggregator.onMacroPress = player::play
+        }
     }
     private val engine by lazy { InputBindingsEngine(aggregator, serviceScope) }
     private val motion by lazy { AndroidMotionSource(this, engine::onMotion) }
@@ -115,6 +119,8 @@ class GamepadOverlayService : Service() {
     private var anchorIsland: Pair<ComposeView, WindowManager.LayoutParams>? = null
     private val widgetIslands = linkedMapOf<String, WidgetIsland>()
     private var currentLayoutId: String = ""
+    // The active layout as arranged for this screen (saved positions for its shape, or auto-fitted)
+    private var arrangedWidgets: List<WidgetConfig> = emptyList()
     private var isLocalDragCommit = false
 
     private val shizukuArgs by lazy {
@@ -408,33 +414,35 @@ class GamepadOverlayService : Service() {
         }
     }
 
-    // Same reference height as GamepadLayoutCanvas, so islands match the in-app layout on any aspect ratio
-    private fun referenceHeightPx(screenW: Int, screenH: Int): Float {
-        val usableH = (screenH - dpToPx(56f)).coerceAtLeast((screenH * 0.80f).toInt())
-        return minOf(usableH.toFloat(), screenW / 2.25f)
+    // The screen below the anchor's strip, laid out like the in-app canvas (same sizes, auto-fit and screen shapes)
+    private fun overlayMetrics(): CanvasMetrics {
+        val (screenW, screenH) = getScreenSize()
+        return CanvasMetrics(screenW.toFloat(), (screenH - dpToPx(48f)).toFloat())
     }
 
-    private fun computeWidgetBoxPx(widget: WidgetConfig, screenW: Int, screenH: Int): Pair<Int, Int> {
-        val refH = referenceHeightPx(screenW, screenH)
-        val rawH = (widget.heightRatio * refH).roundToInt().coerceAtLeast(dpToPx(32f))
-        val rawW = (widget.widthRatio * refH).roundToInt().coerceAtLeast(dpToPx(32f))
-        val w = if (widget.keepsSquareAspect()) minOf(rawW, rawH).coerceAtMost(screenW) else rawW.coerceAtMost(screenW)
-        val h = if (widget.keepsSquareAspect()) w else rawH.coerceAtMost(screenH)
-        return Pair(w, h)
+    private fun overlayShape(metrics: CanvasMetrics): ScreenShape = ScreenShape.of(metrics.width, metrics.height)
+
+    private fun overlayCanvasDp(metrics: CanvasMetrics): DesignSize {
+        val density = resources.displayMetrics.density
+        return DesignSize(metrics.width / density, metrics.height / density)
+    }
+
+    private fun computeWidgetBoxPx(widget: WidgetConfig): Pair<Int, Int> {
+        val rect = overlayMetrics().rectOf(widget)
+        return Pair(rect.width.roundToInt(), rect.height.roundToInt())
     }
 
     private fun computeWidgetWindowBounds(widget: WidgetConfig): IntArray {
         val (screenW, screenH) = getScreenSize()
-        val (wPx, hPx) = computeWidgetBoxPx(widget, screenW, screenH)
+        val rect = overlayMetrics().rectOf(widget)
+        val wPx = rect.width.roundToInt()
+        val hPx = rect.height.roundToInt()
         val pad = dpToPx(12f)
         val winW = wPx + pad * 2
         val winH = hPx + pad * 2
-
         val topOffset = dpToPx(48f)
-        val availX = (screenW - wPx).coerceAtLeast(0)
-        val availY = (screenH - topOffset - hPx).coerceAtLeast(0)
-        val x = (widget.x * availX - pad).roundToInt().coerceIn(0, (screenW - winW).coerceAtLeast(0))
-        val y = (topOffset + widget.y * availY - pad).roundToInt().coerceIn(0, (screenH - winH).coerceAtLeast(0))
+        val x = (rect.left - pad).roundToInt().coerceIn(0, (screenW - winW).coerceAtLeast(0))
+        val y = (topOffset + rect.top - pad).roundToInt().coerceIn(0, (screenH - winH).coerceAtLeast(0))
         return intArrayOf(x, y, winW, winH, wPx, hPx)
     }
 
@@ -444,7 +452,8 @@ class GamepadOverlayService : Service() {
             currentLayoutId = layout.id
         }
 
-        val desiredIds = layout.widgets.map { it.id }.toSet()
+        arrangedWidgets = layout.widgetsFor(overlayMetrics(), resources.displayMetrics.density)
+        val desiredIds = arrangedWidgets.map { it.id }.toSet()
         // Remove islands no longer in layout
         val toRemove = widgetIslands.keys.filterNot { it in desiredIds }
         for (id in toRemove) {
@@ -457,7 +466,7 @@ class GamepadOverlayService : Service() {
         }
 
         // Update existing or add new
-        for (widget in layout.widgets) {
+        for (widget in arrangedWidgets) {
             val bounds = computeWidgetWindowBounds(widget)
             val existing = widgetIslands[widget.id]
             if (existing != null) {
@@ -496,8 +505,7 @@ class GamepadOverlayService : Service() {
                 val opacity by overlayOpacity
                 val cfg by configState
                 val activeState by aggregator.state.collectAsState()
-                val (screenW, screenH) = getScreenSize()
-                val (wPx, hPx) = computeWidgetBoxPx(cfg, screenW, screenH)
+                val (wPx, hPx) = computeWidgetBoxPx(cfg)
                 val wDp = pxToDp(wPx)
                 val hDp = pxToDp(hPx)
 
@@ -514,16 +522,19 @@ class GamepadOverlayService : Service() {
                         layoutRepository.deleteWidget(currentLayoutId, cfg.id)
                     }
                 ) {
-                    RenderGamepadWidget(
-                        config = cfg,
-                        width = wDp,
-                        height = hDp,
-                        enabled = !editMode,
-                        activeState = activeState,
-                        onContribution = { contribution ->
-                            aggregator.updateWidget(cfg.id, contribution)
-                        }
-                    )
+                    val macros = layoutRepository.document.collectAsState().value.macros
+                    CompositionLocalProvider(LocalMacros provides macros) {
+                        RenderGamepadWidget(
+                            config = cfg,
+                            width = wDp,
+                            height = hDp,
+                            enabled = !editMode,
+                            activeState = activeState,
+                            onContribution = { contribution ->
+                                aggregator.updateWidget(cfg.id, contribution)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -546,8 +557,7 @@ class GamepadOverlayService : Service() {
 
     private fun handleWidgetIslandResize(widgetId: String, dx: Float, dy: Float) {
         val island = widgetIslands[widgetId] ?: return
-        val (screenW, screenH) = getScreenSize()
-        val refH = referenceHeightPx(screenW, screenH)
+        val refH = overlayMetrics().refH
         val cur = island.configState.value
         val dW = dx / refH
         val dH = dy / refH
@@ -568,20 +578,16 @@ class GamepadOverlayService : Service() {
 
     private fun commitIslandPosition(widgetId: String) {
         val island = widgetIslands[widgetId] ?: return
-        val (screenW, screenH) = getScreenSize()
+        val metrics = overlayMetrics()
         val cfg = island.configState.value
-        val (wPx, hPx) = computeWidgetBoxPx(cfg, screenW, screenH)
+        val rect = metrics.rectOf(cfg)
         val pad = dpToPx(12f)
         val topOffset = dpToPx(48f)
-        val availX = (screenW - wPx).coerceAtLeast(1).toFloat()
-        val availY = (screenH - topOffset - hPx).coerceAtLeast(1).toFloat()
-
-        val normX = ((island.params.x + pad) / availX).coerceIn(0f, 1f)
-        val normY = ((island.params.y + pad - topOffset) / availY).coerceIn(0f, 1f)
-        val updated = cfg.copy(x = normX, y = normY).clamped()
+        val updated = metrics.place(cfg, rect.copy(left = (island.params.x + pad).toFloat(), top = (island.params.y + pad - topOffset).toFloat()))
         island.configState.value = updated
         isLocalDragCommit = true
-        layoutRepository.updateWidget(currentLayoutId, updated)
+        val edited = arrangedWidgets.map { if (it.id == updated.id) updated else it }
+        layoutRepository.saveShapeEdits(currentLayoutId, overlayShape(metrics), edited, overlayCanvasDp(metrics))
     }
 
     private fun createAnchorIsland() {

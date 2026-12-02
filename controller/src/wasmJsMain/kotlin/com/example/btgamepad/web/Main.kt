@@ -41,6 +41,7 @@ import com.example.btgamepad.layout.LayoutRepository
 import com.example.btgamepad.layout.LayoutStore
 import com.example.btgamepad.layout.LayoutSyncUi
 import com.example.btgamepad.layout.LayoutsDocument
+import com.example.btgamepad.layout.MacroPlayer
 import com.example.btgamepad.ui.GamepadLayoutCanvas
 import com.example.btgamepad.ui.LayoutManagerDialog
 import com.example.btgamepad.resources.Res
@@ -74,6 +75,8 @@ fun main() {
             vibrateMs((10f * scale).roundToInt().coerceAtLeast(1))
         }
     }) { state -> link.sendReport(state.toReport()) }
+    val player = MacroPlayer(MainScope(), { repository.document.value.macros }, aggregator::updateWidget)
+    aggregator.onMacroPress = player::play
     val engine = InputBindingsEngine(aggregator, MainScope())
     val motionUnavailable = webMotionUnavailableReason()
     if (motionUnavailable == null) {
@@ -113,7 +116,7 @@ private fun createLink(): Triple<PadLink, LayoutStore, DeviceLayouts?> {
     server?.let { window.localStorage.setItem(SERVER_KEY, it) }
     val host = server ?: window.location.host
     lateinit var deviceLayouts: DeviceLayouts
-    val link = ServerLink(host, isManagerPage()) { data -> deviceLayouts.onServerDocument(data?.let(LayoutsDocument::fromJson)) }
+    val link = ServerLink(host, isManagerPage()) { data -> deviceLayouts.onServerDocument(data) }
     deviceLayouts = DeviceLayouts(host, isAutoCommit(), link::send)
     return Triple(link, deviceLayouts, deviceLayouts)
 }

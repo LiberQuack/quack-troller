@@ -58,9 +58,9 @@ class InputBindingsEngine(
             return true
         }
         val binding = bindings.keys.firstOrNull { it.key == key } ?: return false
-        val input = binding.input
-        if (input != null) {
-            aggregator.updateWidget("key:$key", WidgetInputContribution.fromSingleInput(input, down))
+        val press = binding.press
+        if (press != null) {
+            aggregator.updateWidget("key:$key", WidgetInputContribution().plus(press, down))
             return true
         }
         when (binding.keyAction) {
@@ -144,7 +144,7 @@ class InputBindingsEngine(
             }
             lastShakeAt[index] = now
             val id = "shake:$index"
-            aggregator.updateWidget(id, WidgetInputContribution.fromSingleInput(shake.input, true))
+            aggregator.updateWidget(id, WidgetInputContribution().plus(shake.input, true))
             scope.launch {
                 delay(SHAKE_PRESS_MS)
                 aggregator.removeWidget(id)
