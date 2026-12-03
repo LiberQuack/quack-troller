@@ -16,7 +16,9 @@ data class WidgetInputContribution(
     // A finger is on the widget even if it sends nothing yet (stick inside its deadzone)
     val touched: Boolean = false,
     // Macros held down: each one starts playing when it's first pressed
-    val macros: Set<String> = emptySet()
+    val macros: Set<String> = emptySet(),
+    // The finger is past the flick out distance: a lighter tick tells the player they reached it
+    val reached: Boolean = false
 ) {
     /** Adds an action pressed by [amount]: its input (see the other [plus]), or its macro while pressed at all */
     fun plus(action: Action?, amount: Float): WidgetInputContribution {
@@ -98,7 +100,8 @@ data class AggregatedGamepadState(
  * button, stick, or trigger never clobber each other.
  */
 class GamepadInputAggregator(
-    private val onPress: () -> Unit = {},
+    // A haptic tick, at full [strength] (1) for presses
+    private val onPress: (strength: Float) -> Unit = {},
     private val onStateChanged: (AggregatedGamepadState) -> Unit
 ) {
     private val contributions = linkedMapOf<String, WidgetInputContribution>()
@@ -115,8 +118,12 @@ class GamepadInputAggregator(
         } else {
             contributions[widgetId] = contribution
         }
-        if (isNewPress(previous, contribution)) {
-            onPress()
+        val pressed = isNewPress(previous, contribution)
+        if (pressed) {
+            onPress(1f)
+        }
+        if (!pressed && contribution.reached && !previous.reached) {
+            onPress(REACH_TICK)
         }
         (contribution.macros - previous.macros).forEach { onMacroPress(it) }
         recomputeAndDispatch()
@@ -135,6 +142,11 @@ class GamepadInputAggregator(
             return true
         }
         return (next.lt > 0f && previous.lt == 0f) || (next.rt > 0f && previous.rt == 0f)
+    }
+
+    companion object {
+        // Reaching the flick out distance ticks half as strong as a press
+        const val REACH_TICK = 0.5f
     }
 
     fun removeWidget(widgetId: String) {

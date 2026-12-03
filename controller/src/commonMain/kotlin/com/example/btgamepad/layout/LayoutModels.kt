@@ -127,16 +127,22 @@ data class WidgetConfig(
     val stickSide: StickSide = StickSide.LEFT,
     val doubleTapAction: Action? = null,
     val eightWay: Boolean = false,
+    // Button pad drawn as a circle instead of a rounded square
+    val round: Boolean = false,
     // How far, as a fraction of the widget's radius (half its length for a slider), a finger must move
     val deadzone: Float = DEFAULT_DEADZONE,
     // Two-way slider stacked top to bottom instead of side by side
     val vertical: Boolean = false,
     // Tap mode: a tap latches a button until the next tap; sliding: what was left pressed stays until the next touch
     val toggle: Boolean = false,
+    // Toggle: what stays pressed is let go after this many seconds (0: only by the next touch)
+    val toggleTimeout: Float = 0f,
     // Response of analog values (sticks, sliding triggers), and the curve's settings
     val curve: AnalogCurve = AnalogCurve.LINEAR,
     val curveReach: Float = DEFAULT_CURVE_REACH,
-    val curveExponent: Float = DEFAULT_CURVE_EXPONENT
+    val curveExponent: Float = DEFAULT_CURVE_EXPONENT,
+    // Flicking out past the edge (glide widgets and sticks); kept while in tap mode, but off
+    val flickOut: FlickOut? = null
 ) {
     fun analogOutput(amount: Float): Float = curve.apply(amount, curveReach, curveExponent)
 
@@ -155,6 +161,38 @@ data class WidgetConfig(
     }
 
     val activeDoubleTap: Action? get() = doubleTapAction.takeIf { usesGlideGestures() }
+
+    /** Flick out as it plays: only on glide gestures, with something assigned. A slider's ends point along it. */
+    val activeFlickOut: FlickOut?
+        get() {
+            val active = flickOut?.takeIf { usesGlideGestures() && it.actions.any { action -> action != null } } ?: return null
+            if (type != WidgetType.TWO_WAY_SLIDER) {
+                return active
+            }
+            if (vertical) {
+                return active.copy(rotation = 0f)
+            }
+            return active.copy(rotation = 270f)
+        }
+
+    /** Whether lifting keeps what the widget left pressed: always with toggle, else after a flick out set to hold */
+    fun holdsOnLift(flickedOut: Boolean): Boolean = toggle || (flickedOut && activeFlickOut?.holdsAfterFlick(toggle) == true)
+
+    /** How long [holdsOnLift] holds before letting go; 0 waits for the next touch */
+    fun holdSeconds(): Float {
+        if (toggle) {
+            return toggleTimeout
+        }
+        return activeFlickOut?.holdSeconds ?: 0f
+    }
+
+    /** How many flick out sections it may have: a slider one per end */
+    fun flickOutSections(): IntRange {
+        if (type == WidgetType.TWO_WAY_SLIDER) {
+            return 2..2
+        }
+        return 1..FlickOut.MAX_SECTIONS
+    }
 
     fun isValid(): Boolean = when (type) {
         WidgetType.BUTTON_PAD -> buttons.size in 1..MAX_PAD_BUTTONS && buttons.none { it == null }
@@ -203,7 +241,9 @@ data class WidgetConfig(
         return copy(
             x = x.coerceIn(0f, 1f), y = y.coerceIn(0f, 1f), widthRatio = w, heightRatio = h,
             deadzone = deadzone.coerceIn(0f, MAX_DEADZONE), rotation = (rotation % 360f + 360f) % 360f,
-            curveReach = curveReach.coerceIn(CURVE_REACH_RANGE), curveExponent = curveExponent.coerceIn(CURVE_EXPONENT_RANGE)
+            toggleTimeout = toggleTimeout.coerceIn(0f, MAX_TOGGLE_TIMEOUT),
+            curveReach = curveReach.coerceIn(CURVE_REACH_RANGE), curveExponent = curveExponent.coerceIn(CURVE_EXPONENT_RANGE),
+            flickOut = flickOut?.clamped(flickOutSections())
         )
     }
 
@@ -218,18 +258,22 @@ data class WidgetConfig(
         put("stickSide", stickSide.id)
         put("doubleTapAction", doubleTapAction?.id)
         put("eightWay", eightWay)
+        put("round", round)
         put("deadzone", deadzone)
         put("vertical", vertical)
         put("toggle", toggle)
+        put("toggleTimeout", toggleTimeout)
         put("curve", curve.id)
         put("curveReach", curveReach)
         put("curveExponent", curveExponent)
+        flickOut?.let { put("flickOut", it.toJson()) }
     }
 
     companion object {
         const val DEFAULT_DEADZONE = 0.10f
         const val MAX_DEADZONE = 0.5f
         const val MAX_PAD_BUTTONS = 8
+        const val MAX_TOGGLE_TIMEOUT = 3600f
         const val DEFAULT_CURVE_REACH = 0.25f
         const val DEFAULT_CURVE_EXPONENT = 2f
         val CURVE_REACH_RANGE = 0.10f..1f
@@ -262,12 +306,15 @@ data class WidgetConfig(
                 stickSide = StickSide.fromId(obj.str("stickSide")),
                 doubleTapAction = Action.fromId(obj.str("doubleTapAction")),
                 eightWay = obj.bool("eightWay"),
+                round = obj.bool("round"),
                 deadzone = obj.float("deadzone", DEFAULT_DEADZONE),
                 vertical = obj.bool("vertical"),
                 toggle = obj.bool("toggle"),
+                toggleTimeout = obj.float("toggleTimeout", 0f),
                 curve = AnalogCurve.fromId(obj.str("curve")),
                 curveReach = obj.float("curveReach", DEFAULT_CURVE_REACH),
-                curveExponent = obj.float("curveExponent", DEFAULT_CURVE_EXPONENT)
+                curveExponent = obj.float("curveExponent", DEFAULT_CURVE_EXPONENT),
+                flickOut = obj.obj("flickOut")?.let(FlickOut::fromJson)
             ).clamped().takeIf { it.isValid() }
         }
     }

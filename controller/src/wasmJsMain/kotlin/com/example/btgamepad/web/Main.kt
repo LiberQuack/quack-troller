@@ -69,10 +69,11 @@ fun main() {
     val (link, store, deviceLayouts) = createLink()
     repository = LayoutRepository(store)
     deviceLayouts?.repository = repository
-    val aggregator = GamepadInputAggregator(onPress = {
+    val aggregator = GamepadInputAggregator(onPress = { strength ->
+        // The web can only vibrate for a while: a weaker tick is a shorter one
         val scale = repository.document.value.hapticScale
         if (scale > 0f) {
-            vibrateMs((10f * scale).roundToInt().coerceAtLeast(1))
+            vibrateMs((10f * scale * strength).roundToInt().coerceAtLeast(1))
         }
     }) { state -> link.sendReport(state.toReport()) }
     val player = MacroPlayer(MainScope(), { repository.document.value.macros }, aggregator::updateWidget)

@@ -28,6 +28,13 @@ object PadSlices {
         return buttons.indices.filter { buttons[it] != null }.minByOrNull { gap(angle, centerAngle(it, buttons.size, rotation)) }
     }
 
+    /** Which of [count] equal slices, the first centered on [rotation], the direction (dx, dy) falls in */
+    fun sliceAt(dx: Float, dy: Float, count: Int, rotation: Float): Int {
+        val sweep = 360f / count
+        val turned = ((angleOf(dx, dy) - rotation + sweep / 2f) % 360f + 360f) % 360f
+        return (turned / sweep).toInt().coerceAtMost(count - 1)
+    }
+
     /** D-pad in 8 equal directions: diagonals press the two directions beside them */
     fun eightWay(dx: Float, dy: Float, buttons: List<Any?>, deadzone: Float): List<Int> {
         if (hypot(dx, dy) < deadzone) {

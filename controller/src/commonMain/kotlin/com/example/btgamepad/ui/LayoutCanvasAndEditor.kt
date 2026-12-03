@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -29,6 +30,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -36,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.zIndex
 import com.example.btgamepad.layout.*
+import com.example.btgamepad.widgets.LocalFlickSpeed
 import com.example.btgamepad.widgets.LocalMacros
 import com.example.btgamepad.widgets.RenderGamepadWidget
 import kotlin.math.roundToInt
@@ -91,6 +94,10 @@ fun GamepadLayoutCanvas(
     val activeState by aggregator.state.collectAsState()
     val macros = repository.document.collectAsState().value.macros
     var showMacros by remember { mutableStateOf(false) }
+    // Trying a widget's flick out: its unsaved settings play live on the canvas, with distance and speed beside it
+    var trying by remember(layout.id) { mutableStateOf<WidgetConfig?>(null) }
+    var lastFlick by remember { mutableStateOf<Float?>(null) }
+    var editingTab by remember { mutableStateOf(0) }
 
     LaunchedEffect(layout.id, isEditMode) { aggregator.clearAll() }
 
@@ -130,8 +137,10 @@ fun GamepadLayoutCanvas(
             }
         }
 
-        draftWidgets.forEach { widget ->
-            key(widget.id) {
+        draftWidgets.forEach { arrangedWidget ->
+            key(arrangedWidget.id) {
+                val tried = trying?.takeIf { it.id == arrangedWidget.id }
+                val widget = tried ?: arrangedWidget
                 val rect = metrics.rectOf(widget)
                 val wPx = rect.width
                 val hPx = rect.height
@@ -146,13 +155,13 @@ fun GamepadLayoutCanvas(
                         .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
                         .zIndex(if (isSelected) 5f else 1f)
                 ) {
-                    CompositionLocalProvider(LocalMacros provides macros) {
-                        RenderGamepadWidget(widget, wDp, hDp, enabled = !isEditMode, activeState = activeState) {
+                    CompositionLocalProvider(LocalMacros provides macros, LocalFlickSpeed provides { lastFlick = it }) {
+                        RenderGamepadWidget(widget, wDp, hDp, enabled = !isEditMode || tried != null, activeState = activeState, showFlickOutReach = isEditMode && trying == null) {
                             aggregator.updateWidget(widget.id, it)
                         }
                     }
 
-                    if (isEditMode) {
+                    if (isEditMode && trying == null) {
                         val cur by rememberUpdatedState(widget)
                         // Touch can send several moves per frame, before `cur` catches up: each gesture adds up its own moves
                         fun replace(updated: WidgetConfig) {
@@ -256,7 +265,21 @@ fun GamepadLayoutCanvas(
             }
         }
 
-        if (isEditMode) {
+        trying?.let { tried ->
+            FlickOutTuningPopup(
+                tried,
+                metrics.rectOf(tried),
+                lastFlick,
+                onChange = { trying = it },
+                onBack = {
+                    editingTab = 1
+                    editingWidget = tried
+                    trying = null
+                }
+            )
+        }
+
+        if (isEditMode && trying == null) {
             ShapeBar(layout, shape, Modifier.align(Alignment.BottomCenter).padding(bottom = 46.dp).zIndex(20f),
                 onMakeMain = { repository.makeMainDesign(layout.id, shape, arranged, canvasDp) },
                 onAutoFit = { repository.autoFitShape(layout.id, shape) }
@@ -317,8 +340,19 @@ fun GamepadLayoutCanvas(
             widget = target,
             macros = macros,
             onSaveMacro = repository::saveMacro,
-            onDismiss = { editingWidget = null },
+            onDismiss = {
+                editingWidget = null
+                editingTab = 0
+            },
+            startTab = editingTab,
+            onTry = { draft ->
+                lastFlick = null
+                trying = draft
+                editingWidget = null
+                editingTab = 0
+            },
             onSave = { updated ->
+                editingTab = 0
                 saveEdits(fitNew = true) { widgets -> widgets.map { if (it.id == updated.id) updated else it } }
                 editingWidget = null
             },
@@ -545,141 +579,177 @@ fun WidgetConfigDialog(
     onSaveMacro: (Macro) -> Unit,
     onDismiss: () -> Unit,
     onSave: (WidgetConfig) -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    // Opens on the flick out tab (back from trying it)
+    startTab: Int = 0,
+    // Leaves the dialog to try the draft's flick out on the controller
+    onTry: (WidgetConfig) -> Unit = {}
 ) {
     var draft by remember(widget) { mutableStateOf(widget) }
     // Which of the widget's buttons (pad button, D-pad direction, slider end) is being assigned
     var pickingSlot by remember { mutableStateOf<Int?>(null) }
     var pickingSingle by remember { mutableStateOf(false) }
     var pickingDbl by remember { mutableStateOf(false) }
+    var pickingFlickOut by remember { mutableStateOf<Int?>(null) }
+    var tab by remember(widget) { mutableStateOf(startTab) }
+    // Turning flick out off and on again within the dialog brings its sections back
+    var lastFlickOut by remember(widget) { mutableStateOf(widget.flickOut ?: FlickOut().clamped(widget.flickOutSections())) }
 
     ModalShell("Configure ${draft.type.displayName}", onDismiss = onDismiss) {
-        when (draft.type) {
-            WidgetType.SINGLE_BUTTON -> {
-                Text("Shape", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ButtonShape.entries.forEach { s ->
-                        FilterChip(
-                            selected = draft.shape == s,
-                            onClick = {
-                                val nextW = when {
-                                    s == ButtonShape.RECTANGLE && draft.widthRatio == draft.heightRatio -> (draft.heightRatio * 1.8f).coerceAtMost(0.9f)
-                                    s != ButtonShape.RECTANGLE -> draft.heightRatio
-                                    else -> draft.widthRatio
-                                }
-                                draft = draft.copy(shape = s, widthRatio = nextW).clamped()
-                            },
-                            label = { Text(s.displayName, fontSize = 11.sp) },
-                            colors = chipColors
-                        )
+        // Flick out has its own tab, for widgets with glide gestures
+        val showsFlickOut = draft.usesGlideGestures()
+        if (showsFlickOut) {
+            ConfigTabs(listOf("General", "Flick Out"), tab) { tab = it }
+        }
+        if (showsFlickOut && tab == 1) {
+            FlickOutSettings(draft, lastFlickOut, macros, { next ->
+                draft = next
+                next.flickOut?.let { lastFlickOut = it }
+            }, onTry = { onTry(draft) }) { pickingFlickOut = it }
+        }
+        if (!showsFlickOut || tab == 0) {
+            when (draft.type) {
+                WidgetType.SINGLE_BUTTON -> {
+                    Text("Shape", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ButtonShape.entries.forEach { s ->
+                            FilterChip(
+                                selected = draft.shape == s,
+                                onClick = {
+                                    val nextW = when {
+                                        s == ButtonShape.RECTANGLE && draft.widthRatio == draft.heightRatio -> (draft.heightRatio * 1.8f).coerceAtMost(0.9f)
+                                        s != ButtonShape.RECTANGLE -> draft.heightRatio
+                                        else -> draft.widthRatio
+                                    }
+                                    draft = draft.copy(shape = s, widthRatio = nextW).clamped()
+                                },
+                                label = { Text(s.displayName, fontSize = 11.sp) },
+                                colors = chipColors
+                            )
+                        }
+                    }
+                    Text("Assigned Button", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(onClick = { pickingSingle = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text(draft.input?.displayName(macros) ?: "Select Input", color = Color.White, fontSize = 12.sp)
+                    }
+                    OutlinedTextField(draft.label, { draft = draft.copy(label = it) }, label = { Text("Centered Label (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                }
+
+                WidgetType.BUTTON_PAD -> {
+                    ModeOptionCards(draft.mode, { it.description }) { draft = draft.copy(mode = it) }
+                    SectionTitle("Shape")
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(false to "Square", true to "Circle").forEach { (round, name) ->
+                            FilterChip(selected = draft.round == round, onClick = { draft = draft.copy(round = round) }, label = { Text(name, fontSize = 11.sp) }, colors = chipColors)
+                        }
+                    }
+                    SectionTitle("Buttons")
+                    ButtonPadPreview(
+                        draft,
+                        macros,
+                        onPick = { pickingSlot = it },
+                        onRotate = { steps -> draft = draft.copy(rotation = draft.rotation + steps * WidgetConfig.rotationStep(draft.buttons.size)).clamped() },
+                        onCount = { count -> draft = withButtonCount(draft, count) }
+                    )
+                    draft.buttons.forEachIndexed { i, input -> InputRow(slotTitle(draft, i), input?.displayName(macros)) { pickingSlot = i } }
+                }
+
+                WidgetType.DPAD -> {
+                    ModeOptionCards(draft.mode, { it.description }) { draft = draft.copy(mode = it) }
+                    SwitchRow("8 Directions", "8 equal zones; diagonals press 2 inputs", draft.eightWay) { draft = draft.copy(eightWay = it) }
+                    SectionTitle("Directions (max 2 neighbours at once)")
+                    draft.buttons.forEachIndexed { i, input -> InputRow(slotTitle(draft, i), input?.displayName(macros)) { pickingSlot = i } }
+                }
+
+                WidgetType.ANALOG_STICK -> {
+                    Text("Analog Stick Side", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StickSide.entries.forEach { side ->
+                            FilterChip(
+                                selected = draft.stickSide == side,
+                                onClick = {
+                                    val autoLbl = if (draft.label in listOf("", "LS", "RS")) (if (side == StickSide.LEFT) "LS" else "RS") else draft.label
+                                    draft = draft.copy(stickSide = side, label = autoLbl)
+                                },
+                                label = { Text(side.displayName, fontSize = 11.sp) },
+                                colors = chipColors
+                            )
+                        }
+                    }
+                    OutlinedTextField(draft.label, { draft = draft.copy(label = it) }, label = { Text("Stick Label") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
+                    ModeOptionCards(
+                        draft.mode,
+                        subtitle = { if (it == TouchInputMode.GLIDE) "The stick centers wherever your thumb lands" else "The stick's center stays where it's drawn" },
+                        title = { if (it == TouchInputMode.GLIDE) "Glide" else "Fixed" }
+                    ) { draft = draft.copy(mode = it) }
+                }
+
+                WidgetType.TWO_WAY_SLIDER -> {
+                    SectionTitle("Inputs")
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SLIDER_PRESETS.forEach { pair ->
+                            FilterChip(
+                                selected = draft.buttons == pair,
+                                onClick = { draft = draft.copy(buttons = pair) },
+                                label = { Text(pair.joinToString(" / ") { it.shortLabel(macros) }, fontSize = 11.sp) },
+                                colors = chipColors
+                            )
+                        }
+                    }
+                    draft.buttons.forEachIndexed { i, input -> InputRow(slotTitle(draft, i), input?.displayName(macros)) { pickingSlot = i } }
+                    SectionTitle("Layout")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(false to "Side by side", true to "Stacked").forEach { (vertical, name) ->
+                            FilterChip(
+                                selected = draft.vertical == vertical,
+                                onClick = {
+                                    if (draft.vertical != vertical) {
+                                        // Turn the widget a quarter: its long side follows the inputs
+                                        draft = draft.copy(vertical = vertical, widthRatio = draft.heightRatio, heightRatio = draft.widthRatio).clamped()
+                                    }
+                                },
+                                label = { Text(name, fontSize = 11.sp) },
+                                colors = chipColors
+                            )
+                        }
+                    }
+                    ModeOptionCards(draft.mode, { if (it == TouchInputMode.GLIDE) "Slide toward an end to press it; triggers pull 0–100%" else "Tap a half to press it" }) {
+                        draft = draft.copy(mode = it)
                     }
                 }
-                Text("Assigned Button", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                OutlinedButton(onClick = { pickingSingle = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text(draft.input?.displayName(macros) ?: "Select Input", color = Color.White, fontSize = 12.sp)
-                }
-                OutlinedTextField(draft.label, { draft = draft.copy(label = it) }, label = { Text("Centered Label (optional)") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
             }
 
-            WidgetType.BUTTON_PAD -> {
-                ModeOptionCards(draft.mode, { it.description }) { draft = draft.copy(mode = it) }
-                SectionTitle("Buttons")
-                ButtonPadPreview(
-                    draft,
-                    macros,
-                    onPick = { pickingSlot = it },
-                    onRotate = { steps -> draft = draft.copy(rotation = draft.rotation + steps * WidgetConfig.rotationStep(draft.buttons.size)).clamped() },
-                    onCount = { count -> draft = withButtonCount(draft, count) }
-                )
-                draft.buttons.forEachIndexed { i, input -> InputRow(slotTitle(draft, i), input?.displayName(macros)) { pickingSlot = i } }
+            if (draft.hasAnalogOutput()) {
+                CurveSettings(draft) { draft = it }
             }
 
-            WidgetType.DPAD -> {
-                ModeOptionCards(draft.mode, { it.description }) { draft = draft.copy(mode = it) }
-                SwitchRow("8 Directions", "8 equal zones; diagonals press 2 inputs", draft.eightWay) { draft = draft.copy(eightWay = it) }
-                SectionTitle("Directions (max 2 neighbours at once)")
-                draft.buttons.forEachIndexed { i, input -> InputRow(slotTitle(draft, i), input?.displayName(macros)) { pickingSlot = i } }
+            var toggleHint = "A tap keeps the button pressed until the next tap releases it"
+            if (draft.holdsLastValue()) {
+                toggleHint = "What you leave pressed (a stick's tilt, a trigger's %) stays until the next touch"
+            }
+            SwitchRow("Toggle", toggleHint, draft.toggle) { draft = draft.copy(toggle = it) }
+            if (draft.toggle) {
+                SecondsSetting("Auto-release", draft.toggleTimeout) { draft = draft.copy(toggleTimeout = it).clamped() }
+                var releaseHint = "Lets go of what toggle holds after this many seconds"
+                if (draft.toggleTimeout <= 0f) {
+                    releaseHint = "Off: what toggle holds stays until the next touch"
+                }
+                Text(releaseHint, color = Color(0xFFB0B0C0), fontSize = 10.sp)
             }
 
-            WidgetType.ANALOG_STICK -> {
-                Text("Analog Stick Side", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StickSide.entries.forEach { side ->
-                        FilterChip(
-                            selected = draft.stickSide == side,
-                            onClick = {
-                                val autoLbl = if (draft.label in listOf("", "LS", "RS")) (if (side == StickSide.LEFT) "LS" else "RS") else draft.label
-                                draft = draft.copy(stickSide = side, label = autoLbl)
-                            },
-                            label = { Text(side.displayName, fontSize = 11.sp) },
-                            colors = chipColors
-                        )
-                    }
-                }
-                OutlinedTextField(draft.label, { draft = draft.copy(label = it) }, label = { Text("Stick Label") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
-                ModeOptionCards(
-                    draft.mode,
-                    subtitle = { if (it == TouchInputMode.GLIDE) "The stick centers wherever your thumb lands" else "The stick's center stays where it's drawn" },
-                    title = { if (it == TouchInputMode.GLIDE) "Glide" else "Fixed" }
-                ) { draft = draft.copy(mode = it) }
+            if (draft.usesGlideGestures()) {
+                GlideSettings(draft, macros, { draft = it }) { pickingDbl = true }
             }
 
-            WidgetType.TWO_WAY_SLIDER -> {
-                SectionTitle("Inputs")
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SLIDER_PRESETS.forEach { pair ->
-                        FilterChip(
-                            selected = draft.buttons == pair,
-                            onClick = { draft = draft.copy(buttons = pair) },
-                            label = { Text(pair.joinToString(" / ") { it.shortLabel(macros) }, fontSize = 11.sp) },
-                            colors = chipColors
-                        )
-                    }
-                }
-                draft.buttons.forEachIndexed { i, input -> InputRow(slotTitle(draft, i), input?.displayName(macros)) { pickingSlot = i } }
-                SectionTitle("Layout")
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(false to "Side by side", true to "Stacked").forEach { (vertical, name) ->
-                        FilterChip(
-                            selected = draft.vertical == vertical,
-                            onClick = {
-                                if (draft.vertical != vertical) {
-                                    // Turn the widget a quarter: its long side follows the inputs
-                                    draft = draft.copy(vertical = vertical, widthRatio = draft.heightRatio, heightRatio = draft.widthRatio).clamped()
-                                }
-                            },
-                            label = { Text(name, fontSize = 11.sp) },
-                            colors = chipColors
-                        )
-                    }
-                }
-                ModeOptionCards(draft.mode, { if (it == TouchInputMode.GLIDE) "Slide toward an end to press it; triggers pull 0–100%" else "Tap a half to press it" }) {
-                    draft = draft.copy(mode = it)
-                }
+            Text("Size", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            val (widthRange, heightRange) = draft.sizeRanges()
+            if (draft.keepsSquareAspect()) {
+                RatioSlider("Scale", draft.heightRatio, heightRange) { draft = draft.copy(widthRatio = it, heightRatio = it).clamped() }
+            } else {
+                RatioSlider("Width", draft.widthRatio, widthRange) { draft = draft.copy(widthRatio = it).clamped() }
+                RatioSlider("Height", draft.heightRatio, heightRange) { draft = draft.copy(heightRatio = it).clamped() }
             }
-        }
 
-        if (draft.hasAnalogOutput()) {
-            CurveSettings(draft) { draft = it }
-        }
-
-        var toggleHint = "A tap keeps the button pressed until the next tap releases it"
-        if (draft.holdsLastValue()) {
-            toggleHint = "What you leave pressed (a stick's tilt, a trigger's %) stays until the next touch"
-        }
-        SwitchRow("Toggle", toggleHint, draft.toggle) { draft = draft.copy(toggle = it) }
-
-        if (draft.usesGlideGestures()) {
-            GlideSettings(draft, macros, { draft = it }) { pickingDbl = true }
-        }
-
-        Text("Size", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-        val (widthRange, heightRange) = draft.sizeRanges()
-        if (draft.keepsSquareAspect()) {
-            RatioSlider("Scale", draft.heightRatio, heightRange) { draft = draft.copy(widthRatio = it, heightRatio = it).clamped() }
-        } else {
-            RatioSlider("Width", draft.widthRatio, widthRange) { draft = draft.copy(widthRatio = it).clamped() }
-            RatioSlider("Height", draft.heightRatio, heightRange) { draft = draft.copy(heightRatio = it).clamped() }
         }
 
         Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
@@ -710,6 +780,16 @@ fun WidgetConfigDialog(
     if (pickingDbl) {
         ActionPickerDialog("2-Clicks & Hold Action", true, draft.doubleTapAction, macros, onSaveMacro, { pickingDbl = false }) {
             draft = draft.copy(doubleTapAction = it); pickingDbl = false
+        }
+    }
+
+    pickingFlickOut?.let { slot ->
+        val flickOut = draft.flickOut ?: return@let
+        ActionPickerDialog("Flick Out: ${flickOutSlotTitle(draft, slot)}", true, flickOut.actions[slot], macros, onSaveMacro, { pickingFlickOut = null }) { chosen ->
+            val actions = flickOut.actions.mapIndexed { i, action -> if (i == slot) chosen else action }
+            draft = draft.copy(flickOut = flickOut.copy(actions = actions))
+            lastFlickOut = draft.flickOut!!
+            pickingFlickOut = null
         }
     }
 
@@ -759,7 +839,7 @@ private fun withButtonCount(widget: WidgetConfig, count: Int): WidgetConfig {
 }
 
 @Composable
-private fun SwitchRow(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun SwitchRow(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -779,13 +859,54 @@ private fun SwitchRow(title: String, subtitle: String, checked: Boolean, onChang
     }
 }
 
+/** A number of seconds: a 0–5 s slider, or any number typed in (toggle's auto-release, a flick out's hold) */
+@Composable
+internal fun SecondsSetting(label: String, seconds: Float, onChange: (Float) -> Unit) {
+    var text by remember { mutableStateOf(secondsText(seconds)) }
+    // The slider rewrites the field; what's being typed stays as typed
+    LaunchedEffect(seconds) {
+        if (text.toFloatOrNull() != seconds) {
+            text = secondsText(seconds)
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(label, color = Color.LightGray, fontSize = 11.sp)
+        Slider(
+            value = seconds.coerceIn(0f, 5f),
+            onValueChange = { onChange((it * 10f).roundToInt() / 10f) },
+            valueRange = 0f..5f,
+            modifier = Modifier.weight(1f).height(26.dp)
+        )
+        OutlinedTextField(
+            text,
+            { typed ->
+                text = typed
+                typed.toFloatOrNull()?.takeIf { it >= 0f }?.let(onChange)
+            },
+            singleLine = true,
+            suffix = { Text("s", color = Color.LightGray) },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            colors = fieldColors,
+            textStyle = LocalTextStyle.current.copy(fontSize = 13.sp),
+            modifier = Modifier.width(84.dp)
+        )
+    }
+}
+
+private fun secondsText(seconds: Float): String {
+    if (seconds % 1f == 0f) {
+        return "${seconds.toInt()}"
+    }
+    return "$seconds"
+}
+
 @Composable
 internal fun SectionTitle(text: String) {
     Text(text, color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
 }
 
 @Composable
-private fun InputRow(title: String, assigned: String?, onClick: () -> Unit) {
+internal fun InputRow(title: String, assigned: String?, onClick: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Color(0xFF2B2C3C)).clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -796,7 +917,7 @@ private fun InputRow(title: String, assigned: String?, onClick: () -> Unit) {
     }
 }
 
-private fun degrees(value: Float): String {
+internal fun degrees(value: Float): String {
     if (value % 1f == 0f) {
         return "${value.toInt()}°"
     }
