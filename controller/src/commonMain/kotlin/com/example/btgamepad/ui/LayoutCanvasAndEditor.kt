@@ -94,7 +94,7 @@ fun GamepadLayoutCanvas(
     val activeState by aggregator.state.collectAsState()
     val macros = repository.document.collectAsState().value.macros
     var showMacros by remember { mutableStateOf(false) }
-    // Trying a widget's flick out: its unsaved settings play live on the canvas, with distance and speed beside it
+    // Trying a widget's edge actions: its unsaved settings play live on the canvas, with distance and speed beside it
     var trying by remember(layout.id) { mutableStateOf<WidgetConfig?>(null) }
     var lastFlick by remember { mutableStateOf<Float?>(null) }
     var editingTab by remember { mutableStateOf(0) }
@@ -156,7 +156,7 @@ fun GamepadLayoutCanvas(
                         .zIndex(if (isSelected) 5f else 1f)
                 ) {
                     CompositionLocalProvider(LocalMacros provides macros, LocalFlickSpeed provides { lastFlick = it }) {
-                        RenderGamepadWidget(widget, wDp, hDp, enabled = !isEditMode || tried != null, activeState = activeState, showFlickOutReach = isEditMode && trying == null) {
+                        RenderGamepadWidget(widget, wDp, hDp, enabled = !isEditMode || tried != null, activeState = activeState, showEdgeReach = isEditMode && trying == null) {
                             aggregator.updateWidget(widget.id, it)
                         }
                     }
@@ -266,7 +266,7 @@ fun GamepadLayoutCanvas(
         }
 
         trying?.let { tried ->
-            FlickOutTuningPopup(
+            EdgeTuningPopup(
                 tried,
                 metrics.rectOf(tried),
                 lastFlick,
@@ -580,9 +580,9 @@ fun WidgetConfigDialog(
     onDismiss: () -> Unit,
     onSave: (WidgetConfig) -> Unit,
     onDelete: () -> Unit,
-    // Opens on the flick out tab (back from trying it)
+    // Opens on the edge actions tab (back from trying it)
     startTab: Int = 0,
-    // Leaves the dialog to try the draft's flick out on the controller
+    // Leaves the dialog to try the draft's edge actions on the controller
     onTry: (WidgetConfig) -> Unit = {}
 ) {
     var draft by remember(widget) { mutableStateOf(widget) }
@@ -590,24 +590,24 @@ fun WidgetConfigDialog(
     var pickingSlot by remember { mutableStateOf<Int?>(null) }
     var pickingSingle by remember { mutableStateOf(false) }
     var pickingDbl by remember { mutableStateOf(false) }
-    var pickingFlickOut by remember { mutableStateOf<Int?>(null) }
+    var pickingEdge by remember { mutableStateOf<Int?>(null) }
     var tab by remember(widget) { mutableStateOf(startTab) }
-    // Turning flick out off and on again within the dialog brings its sections back
-    var lastFlickOut by remember(widget) { mutableStateOf(widget.flickOut ?: FlickOut().clamped(widget.flickOutSections())) }
+    // Turning edge actions off and on again within the dialog brings its sections back
+    var lastEdge by remember(widget) { mutableStateOf(widget.edge ?: EdgeActions().clamped(widget.edgeSections())) }
 
     ModalShell("Configure ${draft.type.displayName}", onDismiss = onDismiss) {
-        // Flick out has its own tab, for widgets with glide gestures
-        val showsFlickOut = draft.usesGlideGestures()
-        if (showsFlickOut) {
-            ConfigTabs(listOf("General", "Flick Out"), tab) { tab = it }
+        // Edge actions have their own tab, for widgets with glide gestures
+        val showsEdge = draft.usesGlideGestures()
+        if (showsEdge) {
+            ConfigTabs(listOf("General", "Edge Actions"), tab) { tab = it }
         }
-        if (showsFlickOut && tab == 1) {
-            FlickOutSettings(draft, lastFlickOut, macros, { next ->
+        if (showsEdge && tab == 1) {
+            EdgeActionsSettings(draft, lastEdge, macros, { next ->
                 draft = next
-                next.flickOut?.let { lastFlickOut = it }
-            }, onTry = { onTry(draft) }) { pickingFlickOut = it }
+                next.edge?.let { lastEdge = it }
+            }, onTry = { onTry(draft) }) { pickingEdge = it }
         }
-        if (!showsFlickOut || tab == 0) {
+        if (!showsEdge || tab == 0) {
             when (draft.type) {
                 WidgetType.SINGLE_BUTTON -> {
                     Text("Shape", color = Color(0xFF81D4FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -783,13 +783,13 @@ fun WidgetConfigDialog(
         }
     }
 
-    pickingFlickOut?.let { slot ->
-        val flickOut = draft.flickOut ?: return@let
-        ActionPickerDialog("Flick Out: ${flickOutSlotTitle(draft, slot)}", true, flickOut.actions[slot], macros, onSaveMacro, { pickingFlickOut = null }) { chosen ->
-            val actions = flickOut.actions.mapIndexed { i, action -> if (i == slot) chosen else action }
-            draft = draft.copy(flickOut = flickOut.copy(actions = actions))
-            lastFlickOut = draft.flickOut!!
-            pickingFlickOut = null
+    pickingEdge?.let { slot ->
+        val edge = draft.edge ?: return@let
+        ActionPickerDialog("Edge Action: ${edgeSlotTitle(draft, slot)}", true, edge.actions[slot], macros, onSaveMacro, { pickingEdge = null }) { chosen ->
+            val actions = edge.actions.mapIndexed { i, action -> if (i == slot) chosen else action }
+            draft = draft.copy(edge = edge.copy(actions = actions))
+            lastEdge = draft.edge!!
+            pickingEdge = null
         }
     }
 
@@ -859,7 +859,7 @@ internal fun SwitchRow(title: String, subtitle: String, checked: Boolean, onChan
     }
 }
 
-/** A number of seconds: a 0–5 s slider, or any number typed in (toggle's auto-release, a flick out's hold) */
+/** A number of seconds: a 0–5 s slider, or any number typed in (toggle's auto-release, edge actions' hold) */
 @Composable
 internal fun SecondsSetting(label: String, seconds: Float, onChange: (Float) -> Unit) {
     var text by remember { mutableStateOf(secondsText(seconds)) }

@@ -54,81 +54,89 @@ internal fun ConfigTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Un
     }
 }
 
-/** Flick out: on or off, how it triggers, what each direction fires; [onTry] tunes distance and speed on the controller */
+/** Edge actions: on or off, what each direction fires, what fires them; [onTry] tunes distance and speed on the controller */
 @Composable
-internal fun FlickOutSettings(draft: WidgetConfig, last: FlickOut, macros: List<Macro>, onChange: (WidgetConfig) -> Unit, onTry: () -> Unit, onPick: (Int) -> Unit) {
-    val flickOut = draft.flickOut
-    SwitchRow("Flick Out", "Flick out past the edge to press one more input or play a macro", flickOut != null) { on ->
-        onChange(draft.copy(flickOut = last.takeIf { on }))
+internal fun EdgeActionsSettings(draft: WidgetConfig, last: EdgeActions, macros: List<Macro>, onChange: (WidgetConfig) -> Unit, onTry: () -> Unit, onPick: (Int) -> Unit) {
+    val edge = draft.edge
+    SwitchRow("Edge Actions", "Going past the widget's edge presses one more input or plays a macro, one per direction", edge != null) { on ->
+        onChange(draft.copy(edge = last.takeIf { on }))
     }
-    flickOut ?: return
-
-    OptionCards("Trigger", FlickOutTrigger.entries, flickOut.trigger, { it.displayName }, { it.description }) {
-        onChange(draft.copy(flickOut = flickOut.copy(trigger = it)))
-    }
+    edge ?: return
 
     if (draft.type == WidgetType.TWO_WAY_SLIDER) {
         SectionTitle("Ends")
-        flickOut.actions.forEachIndexed { i, action -> InputRow(flickOutSlotTitle(draft, i), action?.displayName(macros)) { onPick(i) } }
+        edge.actions.forEachIndexed { i, action -> InputRow(edgeSlotTitle(draft, i), action?.displayName(macros)) { onPick(i) } }
     }
     if (draft.type != WidgetType.TWO_WAY_SLIDER) {
         SectionTitle("Directions")
-        FlickOutDonut(
-            flickOut,
+        EdgeDonut(
+            edge,
             macros,
             onPick = onPick,
-            onRotate = { steps -> onChange(draft.copy(flickOut = flickOut.copy(rotation = flickOut.rotation + steps * WidgetConfig.rotationStep(flickOut.actions.size))).clamped()) },
-            onCount = { count -> onChange(draft.copy(flickOut = withSectionCount(flickOut, count)).clamped()) }
+            onRotate = { steps -> onChange(draft.copy(edge = edge.copy(rotation = edge.rotation + steps * WidgetConfig.rotationStep(edge.actions.size))).clamped()) },
+            onCount = { count -> onChange(draft.copy(edge = withSectionCount(edge, count)).clamped()) }
         )
-        flickOut.actions.forEachIndexed { i, action -> InputRow(flickOutSlotTitle(draft, i), action?.displayName(macros)) { onPick(i) } }
+        edge.actions.forEachIndexed { i, action -> InputRow(edgeSlotTitle(draft, i), action?.displayName(macros)) { onPick(i) } }
     }
 
-    SectionTitle("Distance & Speed")
-    val speed = (flickOut.speed * 10f).roundToInt() / 10f
-    Text("+${(flickOut.distance * 100f).roundToInt()}% past the edge, at $speed/s or faster", color = Color.White, fontSize = 12.sp)
+    OptionCards("Fires on", EdgeFiresOn.entries, edge.firesOn, { it.displayName }, { it.description }) {
+        onChange(draft.copy(edge = edge.copy(firesOn = it)))
+    }
+    OptionCards("When", EdgeTrigger.entries, edge.trigger, { it.displayName }, { it.description }) {
+        onChange(draft.copy(edge = edge.copy(trigger = it)))
+    }
+
+    var reach = "+${(edge.distance * 100f).roundToInt()}% past the edge"
+    var tune = "distance"
+    if (edge.firesOn == EdgeFiresOn.FLICK) {
+        reach += ", at ${(edge.speed * 10f).roundToInt() / 10f}/s or faster"
+        tune = "distance and speed"
+    }
+    SectionTitle("The dashed line")
+    Text(reach, color = Color.White, fontSize = 12.sp)
     Button(onClick = onTry, modifier = Modifier.fillMaxWidth()) { Text("Try it on the controller") }
-    Text("Flick the real widget and tune distance and speed while you do; your changes here are kept", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+    Text("Use the real widget and tune $tune while you do; your changes here are kept", color = Color(0xFFB0B0C0), fontSize = 10.sp)
 
-    OptionCards("Widget input on a flick", FlickOutInput.entries, flickOut.widgetInput, { it.displayName }, { it.description }) {
-        onChange(draft.copy(flickOut = flickOut.copy(widgetInput = it)))
+    OptionCards("Widget input when it fires", EdgeWidgetInput.entries, edge.widgetInput, { it.displayName }, { it.description }) {
+        onChange(draft.copy(edge = edge.copy(widgetInput = it)))
     }
-    if (flickOut.widgetInput == FlickOutInput.HOLD) {
-        SecondsSetting("Hold for", flickOut.holdSeconds) { onChange(draft.copy(flickOut = flickOut.copy(holdSeconds = it)).clamped()) }
-        Text("Only when you lift past the edge after a flick; touching the widget again lets go sooner. 0 s doesn't hold", color = Color(0xFFB0B0C0), fontSize = 10.sp)
+    if (edge.widgetInput == EdgeWidgetInput.HOLD) {
+        SecondsSetting("Hold for", edge.holdSeconds) { onChange(draft.copy(edge = edge.copy(holdSeconds = it)).clamped()) }
+        Text("Only when you lift past the line after it fired; touching the widget again lets go sooner. 0 s doesn't hold", color = Color(0xFFB0B0C0), fontSize = 10.sp)
     }
     if (draft.toggle) {
-        Text("Toggle is on (General): the widget keeps its value while flicking out and holds it after every lift, so this choice doesn't apply", color = Color(0xFFFFD54F), fontSize = 10.sp)
+        Text("Toggle is on (General): the widget keeps its value and holds it after every lift, so this choice doesn't apply", color = Color(0xFFFFD54F), fontSize = 10.sp)
     }
 }
 
-internal fun flickOutSlotTitle(widget: WidgetConfig, index: Int): String {
+internal fun edgeSlotTitle(widget: WidgetConfig, index: Int): String {
     if (widget.type == WidgetType.TWO_WAY_SLIDER) {
         if (widget.vertical) {
             return listOf("Past the top end", "Past the bottom end")[index]
         }
         return listOf("Past the left end", "Past the right end")[index]
     }
-    val flickOut = widget.flickOut ?: return ""
-    if (flickOut.actions.size == 1) {
+    val edge = widget.edge ?: return ""
+    if (edge.actions.size == 1) {
         return "Any direction"
     }
-    return "Section ${index + 1} · ${degrees(PadSlices.centerAngle(index, flickOut.actions.size, flickOut.rotation) % 360f)}"
+    return "Section ${index + 1} · ${degrees(PadSlices.centerAngle(index, edge.actions.size, edge.rotation) % 360f)}"
 }
 
 /** Sections added empty or dropped from the end; the rotation snaps to the new steps */
-private fun withSectionCount(flickOut: FlickOut, count: Int): FlickOut {
-    var actions = flickOut.actions.take(count)
+private fun withSectionCount(edge: EdgeActions, count: Int): EdgeActions {
+    var actions = edge.actions.take(count)
     while (actions.size < count) {
         actions = actions + null
     }
     val step = WidgetConfig.rotationStep(count)
-    return flickOut.copy(actions = actions, rotation = (flickOut.rotation / step).roundToInt() * step)
+    return edge.copy(actions = actions, rotation = (edge.rotation / step).roundToInt() * step)
 }
 
 /** The donut as the widget shows it: tap a section to assign it, turn it in steps, add or remove sections */
 @Composable
-private fun FlickOutDonut(flickOut: FlickOut, macros: List<Macro>, onPick: (Int) -> Unit, onRotate: (Int) -> Unit, onCount: (Int) -> Unit) {
-    val count = flickOut.actions.size
+private fun EdgeDonut(edge: EdgeActions, macros: List<Macro>, onPick: (Int) -> Unit, onRotate: (Int) -> Unit, onCount: (Int) -> Unit) {
+    val count = edge.actions.size
     val step = degrees(WidgetConfig.rotationStep(count))
     val textMeasurer = rememberTextMeasurer()
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -137,10 +145,10 @@ private fun FlickOutDonut(flickOut: FlickOut, macros: List<Macro>, onPick: (Int)
                 EditorChip("−$step", Color(0xFF3A3A50), Color.White) { onRotate(-1) }
             }
             Canvas(
-                Modifier.size(150.dp).pointerInput(flickOut) {
+                Modifier.size(150.dp).pointerInput(edge) {
                     detectTapGestures { pos ->
                         val c = size.width / 2f
-                        onPick(PadSlices.sliceAt(pos.x - c, pos.y - c, count, flickOut.rotation))
+                        onPick(PadSlices.sliceAt(pos.x - c, pos.y - c, count, edge.rotation))
                     }
                 }
             ) {
@@ -154,12 +162,12 @@ private fun FlickOutDonut(flickOut: FlickOut, macros: List<Macro>, onPick: (Int)
                 }
                 drawCircle(Color(0xFF1B1C22), size.width / 2f - width, center)
                 for (i in 0 until count) {
-                    val action = flickOut.actions[i]
+                    val action = edge.actions[i]
                     var color = Color.White.copy(alpha = 0.10f)
                     if (action != null) {
                         color = Color(action.colorHex).copy(alpha = 0.6f)
                     }
-                    val mid = PadSlices.centerAngle(i, count, flickOut.rotation)
+                    val mid = PadSlices.centerAngle(i, count, edge.rotation)
                     drawArc(
                         color, mid - sweep / 2f + gap / 2f - 90f, sweep - gap, useCenter = false,
                         topLeft = Offset(center.x - radius, center.y - radius), size = Size(radius * 2f, radius * 2f), style = Stroke(width)
@@ -186,8 +194,8 @@ private fun FlickOutDonut(flickOut: FlickOut, macros: List<Macro>, onPick: (Int)
             if (count == 1) {
                 sections = "section"
             }
-            Text("$count $sections · ${degrees(flickOut.rotation)}", color = Color.White, fontSize = 12.sp)
-            if (count < FlickOut.MAX_SECTIONS) {
+            Text("$count $sections · ${degrees(edge.rotation)}", color = Color.White, fontSize = 12.sp)
+            if (count < EdgeActions.MAX_SECTIONS) {
                 EditorChip("+", Color(0xFF3A3A50), Color.White) { onCount(count + 1) }
             }
         }
@@ -196,12 +204,12 @@ private fun FlickOutDonut(flickOut: FlickOut, macros: List<Macro>, onPick: (Int)
 }
 
 /**
- * Distance and speed, tuned while flicking the real widget: shows how the last flick measured up. [flick] is the
- * last flick's speed (radii per second), null before the first.
+ * Distance (and a flick out's speed), tuned on the real widget: shows how the last touch measured up. [flick] is
+ * the speed it was judged at (radii per second; 0 if it never got past the line), null before the first.
  */
 @Composable
-internal fun FlickOutTuning(widget: WidgetConfig, flick: Float?, onChange: (WidgetConfig) -> Unit, onBack: () -> Unit) {
-    val flickOut = widget.flickOut ?: return
+internal fun EdgeTuning(widget: WidgetConfig, flick: Float?, onChange: (WidgetConfig) -> Unit, onBack: () -> Unit) {
+    val edge = widget.edge ?: return
     Surface(
         color = Color(0xF222222E),
         shape = RoundedCornerShape(14.dp),
@@ -209,17 +217,19 @@ internal fun FlickOutTuning(widget: WidgetConfig, flick: Float?, onChange: (Widg
         modifier = Modifier.width(300.dp)
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Flick Out · ${widget.effectiveLabel()}", color = Color(0xFF00E5FF), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            RatioSlider("Distance", flickOut.distance, FlickOut.DISTANCE_RANGE, "+${(flickOut.distance * 100f).roundToInt()}%") {
-                onChange(widget.copy(flickOut = flickOut.copy(distance = it)).clamped())
+            Text("Edge Actions · ${widget.effectiveLabel()}", color = Color(0xFF00E5FF), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            RatioSlider("Distance", edge.distance, EdgeActions.DISTANCE_RANGE, "+${(edge.distance * 100f).roundToInt()}%") {
+                onChange(widget.copy(edge = edge.copy(distance = it)).clamped())
             }
             Text("Past the edge, from where the finger lands (the dashed line)", color = Color(0xFFB0B0C0), fontSize = 10.sp)
-            val speed = (flickOut.speed * 10f).roundToInt() / 10f
-            RatioSlider("Speed", flickOut.speed, FlickOut.SPEED_RANGE, "$speed/s") {
-                onChange(widget.copy(flickOut = flickOut.copy(speed = it)).clamped())
+            if (edge.firesOn == EdgeFiresOn.FLICK) {
+                val speed = (edge.speed * 10f).roundToInt() / 10f
+                RatioSlider("Speed", edge.speed, EdgeActions.SPEED_RANGE, "$speed/s") {
+                    onChange(widget.copy(edge = edge.copy(speed = it)).clamped())
+                }
+                Text("Widget sizes (center to edge) per second", color = Color(0xFFB0B0C0), fontSize = 10.sp)
             }
-            Text("Widget sizes (center to edge) per second", color = Color(0xFFB0B0C0), fontSize = 10.sp)
-            Text(flickVerdict(flick, flickOut.speed), color = Color.White, fontSize = 11.sp)
+            Text(verdict(flick, edge), color = Color.White, fontSize = 11.sp)
             Button(onClick = onBack, modifier = Modifier.fillMaxWidth().height(34.dp), contentPadding = PaddingValues(0.dp)) {
                 Text("Back to settings", fontSize = 12.sp)
             }
@@ -227,15 +237,18 @@ internal fun FlickOutTuning(widget: WidgetConfig, flick: Float?, onChange: (Widg
     }
 }
 
-private fun flickVerdict(flick: Float?, speed: Float): String {
+private fun verdict(flick: Float?, edge: EdgeActions): String {
     if (flick == null) {
-        return "Flick past the dashed line to try it"
+        return "Go past the dashed line to try it"
     }
     if (flick <= 0f) {
         return "That one didn't reach the dashed line"
     }
+    if (edge.firesOn == EdgeFiresOn.REACH) {
+        return "Last touch: past the line"
+    }
     val shown = (flick * 10f).roundToInt() / 10f
-    if (flick < speed) {
+    if (flick < edge.speed) {
         return "Last flick: $shown/s, too slow"
     }
     return "Last flick: $shown/s, fast enough"
@@ -246,7 +259,7 @@ private fun flickVerdict(flick: Float?, speed: Float): String {
  * right or to the left, kept inside the canvas.
  */
 @Composable
-internal fun FlickOutTuningPopup(widget: WidgetConfig, rect: WidgetRect, flick: Float?, onChange: (WidgetConfig) -> Unit, onBack: () -> Unit) {
+internal fun EdgeTuningPopup(widget: WidgetConfig, rect: WidgetRect, flick: Float?, onChange: (WidgetConfig) -> Unit, onBack: () -> Unit) {
     Box(
         Modifier.fillMaxSize().zIndex(30f).layout { measurable, constraints ->
             val panel = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
@@ -274,6 +287,6 @@ internal fun FlickOutTuningPopup(widget: WidgetConfig, rect: WidgetRect, flick: 
             }
         }
     ) {
-        FlickOutTuning(widget, flick, onChange, onBack)
+        EdgeTuning(widget, flick, onChange, onBack)
     }
 }

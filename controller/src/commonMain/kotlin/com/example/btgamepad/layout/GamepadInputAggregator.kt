@@ -118,24 +118,36 @@ class GamepadInputAggregator(
         } else {
             contributions[widgetId] = contribution
         }
-        val pressed = isNewPress(previous, contribution)
-        if (pressed) {
-            onPress(1f)
-        }
-        if (!pressed && contribution.reached && !previous.reached) {
-            onPress(REACH_TICK)
+        val strength = tickStrength(previous, contribution)
+        if (strength > 0f) {
+            onPress(strength)
         }
         (contribution.macros - previous.macros).forEach { onMacroPress(it) }
         recomputeAndDispatch()
     }
 
-    // Haptic tick whenever the widget's highlight changes to something pressed: a touch starts, its pressed
-    // buttons change (8-way diagonal -> straight counts), or a trigger leaves rest. Releasing never ticks.
+    // A full tick when something new is pressed. A lighter one when some buttons let go while others stay held
+    // (sliding back along a pad, an 8-way diagonal back to straight), or on reaching the edge actions' line.
+    // Letting go of everything never ticks.
+    private fun tickStrength(previous: WidgetInputContribution, next: WidgetInputContribution): Float {
+        if (isNewPress(previous, next)) {
+            return 1f
+        }
+        if (next.buttonsMask != 0 && (previous.buttonsMask and next.buttonsMask.inv()) != 0) {
+            return LIGHT_TICK
+        }
+        if (next.reached && !previous.reached) {
+            return LIGHT_TICK
+        }
+        return 0f
+    }
+
+    // A touch starts, a button is added, a macro is pressed, or a trigger leaves rest
     private fun isNewPress(previous: WidgetInputContribution, next: WidgetInputContribution): Boolean {
         if (next.touched && !previous.touched) {
             return true
         }
-        if (next.buttonsMask != 0 && next.buttonsMask != previous.buttonsMask) {
+        if ((next.buttonsMask and previous.buttonsMask.inv()) != 0) {
             return true
         }
         if ((next.macros - previous.macros).isNotEmpty()) {
@@ -145,8 +157,8 @@ class GamepadInputAggregator(
     }
 
     companion object {
-        // Reaching the flick out distance ticks half as strong as a press
-        const val REACH_TICK = 0.5f
+        // Releasing part of what's held, or reaching the edge actions' line, ticks half as strong as a press
+        const val LIGHT_TICK = 0.5f
     }
 
     fun removeWidget(widgetId: String) {

@@ -141,8 +141,8 @@ data class WidgetConfig(
     val curve: AnalogCurve = AnalogCurve.LINEAR,
     val curveReach: Float = DEFAULT_CURVE_REACH,
     val curveExponent: Float = DEFAULT_CURVE_EXPONENT,
-    // Flicking out past the edge (glide widgets and sticks); kept while in tap mode, but off
-    val flickOut: FlickOut? = null
+    // Edge actions: going past the edge presses more inputs (glide widgets and sticks); kept while in tap mode, but off
+    val edge: EdgeActions? = null
 ) {
     fun analogOutput(amount: Float): Float = curve.apply(amount, curveReach, curveExponent)
 
@@ -162,10 +162,10 @@ data class WidgetConfig(
 
     val activeDoubleTap: Action? get() = doubleTapAction.takeIf { usesGlideGestures() }
 
-    /** Flick out as it plays: only on glide gestures, with something assigned. A slider's ends point along it. */
-    val activeFlickOut: FlickOut?
+    /** Edge actions as they play: only on glide gestures, with something assigned. A slider's ends point along it. */
+    val activeEdge: EdgeActions?
         get() {
-            val active = flickOut?.takeIf { usesGlideGestures() && it.actions.any { action -> action != null } } ?: return null
+            val active = edge?.takeIf { usesGlideGestures() && it.actions.any { action -> action != null } } ?: return null
             if (type != WidgetType.TWO_WAY_SLIDER) {
                 return active
             }
@@ -175,23 +175,23 @@ data class WidgetConfig(
             return active.copy(rotation = 270f)
         }
 
-    /** Whether lifting keeps what the widget left pressed: always with toggle, else after a flick out set to hold */
-    fun holdsOnLift(flickedOut: Boolean): Boolean = toggle || (flickedOut && activeFlickOut?.holdsAfterFlick(toggle) == true)
+    /** Whether lifting keeps what the widget left pressed: always with toggle, else after edge actions set to hold fired */
+    fun holdsOnLift(fired: Boolean): Boolean = toggle || (fired && activeEdge?.holdsAfterFiring(toggle) == true)
 
     /** How long [holdsOnLift] holds before letting go; 0 waits for the next touch */
     fun holdSeconds(): Float {
         if (toggle) {
             return toggleTimeout
         }
-        return activeFlickOut?.holdSeconds ?: 0f
+        return activeEdge?.holdSeconds ?: 0f
     }
 
-    /** How many flick out sections it may have: a slider one per end */
-    fun flickOutSections(): IntRange {
+    /** How many edge action sections it may have: a slider one per end */
+    fun edgeSections(): IntRange {
         if (type == WidgetType.TWO_WAY_SLIDER) {
             return 2..2
         }
-        return 1..FlickOut.MAX_SECTIONS
+        return 1..EdgeActions.MAX_SECTIONS
     }
 
     fun isValid(): Boolean = when (type) {
@@ -243,7 +243,7 @@ data class WidgetConfig(
             deadzone = deadzone.coerceIn(0f, MAX_DEADZONE), rotation = (rotation % 360f + 360f) % 360f,
             toggleTimeout = toggleTimeout.coerceIn(0f, MAX_TOGGLE_TIMEOUT),
             curveReach = curveReach.coerceIn(CURVE_REACH_RANGE), curveExponent = curveExponent.coerceIn(CURVE_EXPONENT_RANGE),
-            flickOut = flickOut?.clamped(flickOutSections())
+            edge = edge?.clamped(edgeSections())
         )
     }
 
@@ -266,7 +266,7 @@ data class WidgetConfig(
         put("curve", curve.id)
         put("curveReach", curveReach)
         put("curveExponent", curveExponent)
-        flickOut?.let { put("flickOut", it.toJson()) }
+        edge?.let { put("edgeActions", it.toJson()) }
     }
 
     companion object {
@@ -314,7 +314,8 @@ data class WidgetConfig(
                 curve = AnalogCurve.fromId(obj.str("curve")),
                 curveReach = obj.float("curveReach", DEFAULT_CURVE_REACH),
                 curveExponent = obj.float("curveExponent", DEFAULT_CURVE_EXPONENT),
-                flickOut = obj.obj("flickOut")?.let(FlickOut::fromJson)
+                // Saved as "flickOut" before edge actions could fire on reach
+                edge = (obj.obj("edgeActions") ?: obj.obj("flickOut"))?.let(EdgeActions::fromJson)
             ).clamped().takeIf { it.isValid() }
         }
     }

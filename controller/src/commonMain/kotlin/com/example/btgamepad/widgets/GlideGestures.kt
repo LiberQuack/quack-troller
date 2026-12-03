@@ -30,7 +30,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.btgamepad.layout.Action
-import com.example.btgamepad.layout.FlickOut
+import com.example.btgamepad.layout.EdgeActions
+import com.example.btgamepad.layout.Macro
+import com.example.btgamepad.layout.shortLabel
 import com.example.btgamepad.layout.PadSlices
 import com.example.btgamepad.layout.WidgetConfig
 import com.example.btgamepad.layout.WidgetType
@@ -41,6 +43,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -137,27 +140,27 @@ fun DrawScope.drawDeadzoneRing(center: Offset, radius: Float) {
     drawCircle(Color.White.copy(alpha = 0.22f), radius, center, style = Stroke(1.5.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))))
 }
 
-private const val FLICK_OUT_PRESS_MS = 80L
-private const val FLICK_OUT_FLASH_MS = 300L
+private const val EDGE_PRESS_MS = 80L
+private const val EDGE_FLASH_MS = 300L
 
-/** Hears each touch's fastest flick past the edge (radii per second): the config dialog's speed tester */
+/** Hears each touch's speed past the dashed line (radii per second, 0 if it never got there): the tuning popup */
 val LocalFlickSpeed = compositionLocalOf<((Float) -> Unit)?> { null }
 
-/** A flick out fires: its action is pressed briefly and its section flashes */
+/** An edge action fires: it's pressed briefly and its section flashes */
 @Stable
-class FlickOutPress(private val scope: CoroutineScope) {
+class EdgePress(private val scope: CoroutineScope) {
     var action by mutableStateOf<Action?>(null)
         private set
     var lit by mutableStateOf<Int?>(null)
         private set
     // Where the finger landed (the pivot, in the widget's own pixels) while it's on the widget
     var touchAt by mutableStateOf<Offset?>(null)
-    // The finger is past the flick distance: sent along so the player feels a lighter tick on reaching it
+    // The finger is past the dashed line: sent along so the player feels a lighter tick on reaching it
     var reached = false
     private var job: Job? = null
 
     /** Presses [section]'s action; [emit] resends the widget's contribution, which includes [action] */
-    fun fire(flickOut: FlickOut, section: Int, emit: () -> Unit) {
+    fun fire(edge: EdgeActions, section: Int, emit: () -> Unit) {
         job?.cancel()
         job = scope.launch {
             // Let go first, so firing the same action again is a new press
@@ -165,13 +168,13 @@ class FlickOutPress(private val scope: CoroutineScope) {
                 action = null
                 emit()
             }
-            action = flickOut.actions[section]
+            action = edge.actions[section]
             lit = section
             emit()
-            delay(FLICK_OUT_PRESS_MS)
+            delay(EDGE_PRESS_MS)
             action = null
             emit()
-            delay(FLICK_OUT_FLASH_MS - FLICK_OUT_PRESS_MS)
+            delay(EDGE_FLASH_MS - EDGE_PRESS_MS)
             lit = null
         }
     }
@@ -184,9 +187,9 @@ class FlickOutPress(private val scope: CoroutineScope) {
 }
 
 @Composable
-fun rememberFlickOutPress(key: Any): FlickOutPress {
+fun rememberEdgePress(key: Any): EdgePress {
     val scope = rememberCoroutineScope()
-    return remember(key) { FlickOutPress(scope) }
+    return remember(key) { EdgePress(scope) }
 }
 
 // A stick's nub, against the stick's size
@@ -196,10 +199,10 @@ const val STICK_NUB_RATIO = 42f / 204f
 fun sliderPullRange(length: Float): Float = (length * 0.35f).coerceAtLeast(24f)
 
 /**
- * How far from the pivot (px) a flick out's distance counts from: a pad's edge, a stick's full tilt, a slider's
- * full pull. The widget measures [widthPx] by [heightPx] (inside its flick out border).
+ * How far from the pivot (px) the edge actions' distance counts from: a pad's edge, a stick's full tilt, a slider's
+ * full pull. The widget measures [widthPx] by [heightPx] (inside its edge actions border).
  */
-fun flickOutLimit(config: WidgetConfig, widthPx: Float, heightPx: Float): Float = when (config.type) {
+fun edgeLimit(config: WidgetConfig, widthPx: Float, heightPx: Float): Float = when (config.type) {
     WidgetType.ANALOG_STICK -> (widthPx / 2f - widthPx * STICK_NUB_RATIO).coerceAtLeast(1f)
     WidgetType.TWO_WAY_SLIDER -> {
         var length = widthPx
@@ -211,7 +214,7 @@ fun flickOutLimit(config: WidgetConfig, widthPx: Float, heightPx: Float): Float 
     else -> minOf(widthPx, heightPx) / 2f
 }
 
-/** Lets go of what a widget holds (toggle, or a flick's hold) once its time passes; the next touch cancels it */
+/** Lets go of what a widget holds (toggle, or edge actions' hold) once its time passes; the next touch cancels it */
 @Stable
 class HoldTimeout(private val scope: CoroutineScope) {
     private var job: Job? = null
@@ -240,10 +243,10 @@ fun rememberHoldTimeout(key: Any): HoldTimeout {
 }
 
 /**
- * Where flicks start counting from a finger at [center]: a dashed circle, or a dashed line past each end of a
+ * Where edge actions start counting from a finger at [center]: a dashed circle, or a dashed line past each end of a
  * slider ([widthPx] by [heightPx]). May reach beyond the widget.
  */
-fun DrawScope.drawFlickOutReach(config: WidgetConfig, center: Offset, reach: Float, widthPx: Float, heightPx: Float) {
+fun DrawScope.drawEdgeReach(config: WidgetConfig, center: Offset, reach: Float, widthPx: Float, heightPx: Float) {
     val color = Color(0xFF80DEEA).copy(alpha = 0.7f)
     val dash = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx()))
     val stroke = 1.5.dp.toPx()
@@ -262,15 +265,15 @@ fun DrawScope.drawFlickOutReach(config: WidgetConfig, center: Offset, reach: Flo
     }
 }
 
-/** The shape a flick out border follows */
-sealed interface FlickOutOutline {
-    data object Round : FlickOutOutline
+/** The shape the edge actions border follows */
+sealed interface EdgeOutline {
+    data object Round : EdgeOutline
 
     /** A rounded box, [corner] its outer corner radius in dp */
-    data class Box(val corner: Float) : FlickOutOutline
+    data class Box(val corner: Float) : EdgeOutline
 }
 
-private fun flickOutColor(action: Action?, lit: Boolean): Color {
+private fun edgeColor(action: Action?, lit: Boolean): Color {
     if (action == null) {
         return Color.White.copy(alpha = 0.05f)
     }
@@ -281,14 +284,14 @@ private fun flickOutColor(action: Action?, lit: Boolean): Color {
 }
 
 /**
- * The flick out border: a band all around the widget's outline (the area beyond its edge), split into one
+ * The edge actions border: a band all around the widget's outline (the area beyond its edge), split into one
  * section per direction like a donut. Empty sections are faint; the one that fired lights up.
  */
-fun DrawScope.drawFlickOutBorder(flickOut: FlickOut, outline: FlickOutOutline, band: Float, lit: Int?) {
+fun DrawScope.drawEdgeBorder(edge: EdgeActions, outline: EdgeOutline, band: Float, lit: Int?, textMeasurer: TextMeasurer, macros: List<Macro>) {
     val center = Offset(size.width / 2f, size.height / 2f)
     val ring = Path().apply {
         fillType = PathFillType.EvenOdd
-        if (outline is FlickOutOutline.Box) {
+        if (outline is EdgeOutline.Box) {
             val corner = outline.corner.dp.toPx()
             val innerCorner = (corner - band).coerceAtLeast(2.dp.toPx())
             addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(corner)))
@@ -299,17 +302,17 @@ fun DrawScope.drawFlickOutBorder(flickOut: FlickOut, outline: FlickOutOutline, b
         addOval(Rect(center, radius))
         addOval(Rect(center, radius - band))
     }
-    val count = flickOut.actions.size
+    val count = edge.actions.size
     val sweep = 360f / count
     val far = maxOf(size.width, size.height)
     for (i in 0 until count) {
-        val color = flickOutColor(flickOut.actions[i], lit == i)
+        val color = edgeColor(edge.actions[i], lit == i)
         if (count == 1) {
             drawPath(ring, color)
             continue
         }
         // This section's slice of the band, with a small gap on each side
-        val mid = PadSlices.centerAngle(i, count, flickOut.rotation)
+        val mid = PadSlices.centerAngle(i, count, edge.rotation)
         val from = mid - sweep / 2f + 1.5f
         val to = mid + sweep / 2f - 1.5f
         val wedge = Path().apply {
@@ -325,6 +328,37 @@ fun DrawScope.drawFlickOutBorder(flickOut: FlickOut, outline: FlickOutOutline, b
         }
     }
     drawPath(ring, Color.White.copy(alpha = 0.14f), style = Stroke(1.dp.toPx()))
+
+    // Each assigned section's input, in the middle of its stretch of the band
+    val fontSize = (band.toDp().value * 0.62f).coerceIn(7f, 11f).sp
+    for (i in 0 until count) {
+        val action = edge.actions[i] ?: continue
+        val rad = PadSlices.centerAngle(i, count, edge.rotation) * PI.toFloat() / 180f
+        val at = center + Offset(sin(rad), -cos(rad)) * edgeLabelDistance(Offset(sin(rad), -cos(rad)), outline, band)
+        var color = Color.White
+        if (lit == i) {
+            color = Color.Black
+        }
+        val text = textMeasurer.measure(action.shortLabel(macros), TextStyle(color = color, fontSize = fontSize, fontWeight = FontWeight.Bold), maxLines = 1)
+        drawText(text, topLeft = at - Offset(text.size.width / 2f, text.size.height / 2f))
+    }
+}
+
+/** How far from the center, toward [direction], the middle of the band is */
+private fun DrawScope.edgeLabelDistance(direction: Offset, outline: EdgeOutline, band: Float): Float {
+    if (outline !is EdgeOutline.Box) {
+        return minOf(size.width, size.height) / 2f - band / 2f
+    }
+    val halfWidth = size.width / 2f - band / 2f
+    val halfHeight = size.height / 2f - band / 2f
+    var distance = Float.MAX_VALUE
+    if (direction.x != 0f) {
+        distance = halfWidth / abs(direction.x)
+    }
+    if (direction.y != 0f) {
+        distance = minOf(distance, halfHeight / abs(direction.y))
+    }
+    return distance
 }
 
 /** "2×L3"-style hint at the widget's bottom center, lit while the action is held */

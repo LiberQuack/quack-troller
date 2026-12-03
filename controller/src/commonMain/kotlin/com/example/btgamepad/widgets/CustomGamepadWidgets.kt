@@ -57,44 +57,46 @@ fun RenderGamepadWidget(
     enabled: Boolean,
     modifier: Modifier = Modifier,
     activeState: AggregatedGamepadState = AggregatedGamepadState(),
-    // Edit mode: a dashed wireframe where flicks start counting (it shows around the finger while touching too)
-    showFlickOutReach: Boolean = false,
+    // Edit mode: a dashed wireframe where edge actions start counting (it shows around the finger while touching too)
+    showEdgeReach: Boolean = false,
     onContribution: (WidgetInputContribution) -> Unit
 ) {
-    val flickOutPress = rememberFlickOutPress(config.id)
-    val flickOut = config.activeFlickOut
+    val edgePress = rememberEdgePress(config.id)
+    val edge = config.activeEdge
+    val textMeasurer = rememberTextMeasurer()
+    val macros = LocalMacros.current
     var outerWidth = width
     var outerHeight = height
     if (config.type != WidgetType.SINGLE_BUTTON && config.type != WidgetType.TWO_WAY_SLIDER) {
         outerWidth = minOf(width.value, height.value).dp
         outerHeight = outerWidth
     }
-    // Flick out: the widget shrinks inside a border that follows its shape, the area beyond its edge
+    // Edge actions: the widget shrinks inside a border that follows its shape, the area beyond its edge
     var band = 0.dp
-    if (flickOut != null) {
+    if (edge != null) {
         band = (minOf(outerWidth.value, outerHeight.value) * 0.09f).coerceIn(8f, 18f).dp
     }
     val innerWidth = outerWidth - band * 2
     val innerHeight = outerHeight - band * 2
     Box(modifier.size(outerWidth, outerHeight), contentAlignment = Alignment.Center) {
-        if (flickOut != null) {
+        if (edge != null) {
             Canvas(Modifier.fillMaxSize()) {
-                drawFlickOutBorder(flickOut, flickOutOutline(config, innerWidth, innerHeight, band), band.toPx(), flickOutPress.lit)
+                drawEdgeBorder(edge, edgeOutline(config, innerWidth, innerHeight, band), band.toPx(), edgePress.lit, textMeasurer, macros)
             }
         }
         when (config.type) {
             WidgetType.SINGLE_BUTTON -> SingleButtonWidget(config, width, height, enabled, Modifier, activeState, onContribution)
-            WidgetType.BUTTON_PAD -> PadWidget(config, innerWidth, enabled, isDpad = false, flickOutPress, Modifier, activeState, onContribution)
-            WidgetType.DPAD -> PadWidget(config, innerWidth, enabled, isDpad = true, flickOutPress, Modifier, activeState, onContribution)
-            WidgetType.ANALOG_STICK -> AnalogStickWidget(config, innerWidth, enabled, flickOutPress, Modifier, activeState, onContribution)
-            WidgetType.TWO_WAY_SLIDER -> TwoWaySliderWidget(config, innerWidth, innerHeight, enabled, flickOutPress, Modifier, activeState, onContribution)
+            WidgetType.BUTTON_PAD -> PadWidget(config, innerWidth, enabled, isDpad = false, edgePress, Modifier, activeState, onContribution)
+            WidgetType.DPAD -> PadWidget(config, innerWidth, enabled, isDpad = true, edgePress, Modifier, activeState, onContribution)
+            WidgetType.ANALOG_STICK -> AnalogStickWidget(config, innerWidth, enabled, edgePress, Modifier, activeState, onContribution)
+            WidgetType.TWO_WAY_SLIDER -> TwoWaySliderWidget(config, innerWidth, innerHeight, enabled, edgePress, Modifier, activeState, onContribution)
         }
-        val touchAt = flickOutPress.touchAt
-        if (flickOut != null && (showFlickOutReach || touchAt != null)) {
+        val touchAt = edgePress.touchAt
+        if (edge != null && (showEdgeReach || touchAt != null)) {
             // Above the widget, free to reach past it
             Canvas(Modifier.matchParentSize()) {
                 val inner = Offset(innerWidth.toPx(), innerHeight.toPx())
-                val reach = flickOutLimit(config, inner.x, inner.y) * (1f + flickOut.distance)
+                val reach = edgeLimit(config, inner.x, inner.y) * (1f + edge.distance)
                 val corner = Offset(band.toPx(), band.toPx())
                 var center = corner + inner / 2f
                 if (touchAt != null && config.type != WidgetType.TWO_WAY_SLIDER) {
@@ -106,22 +108,22 @@ fun RenderGamepadWidget(
                         center = corner + Offset(inner.x / 2f, touchAt.y)
                     }
                 }
-                drawFlickOutReach(config, center, reach, inner.x, inner.y)
+                drawEdgeReach(config, center, reach, inner.x, inner.y)
             }
         }
     }
 }
 
-/** The outline the flick out border follows: round, or a rounded box with the inner widget's corner radius (dp) */
-private fun flickOutOutline(config: WidgetConfig, innerWidth: Dp, innerHeight: Dp, band: Dp): FlickOutOutline {
+/** The outline the edge actions border follows: round, or a rounded box with the inner widget's corner radius (dp) */
+private fun edgeOutline(config: WidgetConfig, innerWidth: Dp, innerHeight: Dp, band: Dp): EdgeOutline {
     if (config.type == WidgetType.ANALOG_STICK || (config.type == WidgetType.BUTTON_PAD && config.round)) {
-        return FlickOutOutline.Round
+        return EdgeOutline.Round
     }
     if (config.type == WidgetType.TWO_WAY_SLIDER) {
         val scale = ((if (config.vertical) innerWidth else innerHeight).value / 75f).coerceIn(0.6f, 1.8f)
-        return FlickOutOutline.Box(22f * scale + band.value)
+        return EdgeOutline.Box(22f * scale + band.value)
     }
-    return FlickOutOutline.Box(32f * padScale(innerWidth) + band.value)
+    return EdgeOutline.Box(32f * padScale(innerWidth) + band.value)
 }
 
 private fun padScale(size: Dp): Float = (size.value / 210f).coerceIn(0.45f, 1.8f)
@@ -217,7 +219,7 @@ fun PadWidget(
     size: Dp,
     enabled: Boolean,
     isDpad: Boolean,
-    flickOutPress: FlickOutPress,
+    edgePress: EdgePress,
     modifier: Modifier = Modifier,
     activeState: AggregatedGamepadState = AggregatedGamepadState(),
     onContribution: (WidgetInputContribution) -> Unit
@@ -247,7 +249,7 @@ fun PadWidget(
     val deadzonePx = config.deadzone * sizePx / 2f
     val doubleTapAction = config.activeDoubleTap
     val doubleTap = rememberDoubleTapHold(config.id)
-    val flickOut = config.activeFlickOut
+    val edge = config.activeEdge
     // Overshot without toggle: the pad lets go of its buttons while past the edge
     var letGo by remember(config.id) { mutableStateOf(false) }
     val flickSpeed by rememberUpdatedState(LocalFlickSpeed.current)
@@ -261,7 +263,7 @@ fun PadWidget(
             latched = emptyList()
             letGo = false
             doubleTap.reset()
-            flickOutPress.reset()
+            edgePress.reset()
             onContribution(WidgetInputContribution())
         }
     }
@@ -272,7 +274,7 @@ fun PadWidget(
         if (letGo) {
             inputs = emptyList()
         }
-        onContribution(WidgetInputContribution.fromActions(inputs).plus(doubleTapAction, doubleTap.held).plus(flickOutPress.action, true).copy(reached = flickOutPress.reached))
+        onContribution(WidgetInputContribution.fromActions(inputs).plus(doubleTapAction, doubleTap.held).plus(edgePress.action, true).copy(reached = edgePress.reached))
     }
 
     fun hit(from: Offset, to: Offset, deadzone: Float): List<Int> {
@@ -289,29 +291,29 @@ fun PadWidget(
     val gestureModifier = if (!enabled) {
         Modifier
     } else if (isGlide) {
-        Modifier.pointerInput(config.id, buttons, rotation, sizePx, isDpad, isEightWay, deadzonePx, doubleTapAction, toggle, config.toggleTimeout, flickOut) {
+        Modifier.pointerInput(config.id, buttons, rotation, sizePx, isDpad, isEightWay, deadzonePx, doubleTapAction, toggle, config.toggleTimeout, edge) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val origin = down.position
                 val downMs = nowMs()
                 holdTimeout.cancel()
-                val detector = flickOut?.let { FlickOutDetector(flickOutLimit(config, sizePx, sizePx), it) }
+                val detector = edge?.let { EdgeDetector(edgeLimit(config, sizePx, sizePx), it) }
                 detector?.move(nowMs(), 0f, 0f)
-                var flickedOutOnRelease = false
+                var firedOnRelease = false
 
-                fun flickOut(section: Int?) {
+                fun edge(section: Int?) {
                     section ?: return
-                    flickOutPress.fire(flickOut!!, section) { dispatch(pressed) }
+                    edgePress.fire(edge!!, section) { dispatch(pressed) }
                 }
 
-                fun followFlickOut() {
-                    val next = flickOut?.shouldSuppress(toggle) == true && detector?.out == true
+                fun followEdge() {
+                    val next = edge?.shouldSuppress(toggle) == true && detector?.out == true
                     val reached = detector?.reached == true
-                    if (next == letGo && reached == flickOutPress.reached) {
+                    if (next == letGo && reached == edgePress.reached) {
                         return
                     }
                     letGo = next
-                    flickOutPress.reached = reached
+                    edgePress.reached = reached
                     dispatch(pressed)
                 }
                 val isSecondTap = doubleTapAction != null && doubleTap.onDown(downMs)
@@ -323,24 +325,26 @@ fun PadWidget(
                 }
                 crossCenter = origin
                 isTouching = true
-                flickOutPress.touchAt = origin.takeIf { flickOut != null }
+                edgePress.touchAt = origin.takeIf { edge != null }
                 clearHighlightJob?.cancel()
                 activeSlices.clear()
                 relativeTrail.clear()
                 relativeTrail.add(Offset.Zero)
 
+                // What the slide presses now, and the path of slices it went through (sliding back releases)
                 val combo = mutableListOf<Int>()
+                var path = emptyList<Int>()
                 while (true) {
                     val ptr = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                     val moved = ptr.position - origin
                     if (!ptr.pressed) {
                         val section = detector?.release(nowMs(), moved.x, moved.y)
-                        flickedOutOnRelease = section != null
-                        flickOut(section)
+                        firedOnRelease = section != null
+                        edge(section)
                         break
                     }
-                    detector?.let { flickOut(it.move(nowMs(), moved.x, moved.y)) }
-                    followFlickOut()
+                    detector?.let { edge(it.move(nowMs(), moved.x, moved.y)) }
+                    followEdge()
                     relativeTrail.add(moved)
                     val next = hit(origin, ptr.position, deadzonePx)
                     if (isEightWay) {
@@ -353,36 +357,39 @@ fun PadWidget(
                         }
                         continue
                     }
-                    // Sliding on adds buttons: a D-pad keeps two neighbours at most, a button pad keeps them all
+                    // Sliding on adds buttons, sliding back releases them; a D-pad keeps two neighbours at most. The
+                    // center (inside the deadzone) changes nothing
                     val slice = next.firstOrNull() ?: continue
-                    var added = slice !in combo
+                    val nextPath = PadSlices.slid(path, slice)
+                    if (nextPath == path) {
+                        continue
+                    }
+                    path = nextPath
+                    var nowPressed = path
                     if (isDpad) {
-                        added = PadSlices.addDpadDirection(combo, slice)
+                        nowPressed = PadSlices.dpadPressed(path)
                     }
-                    if (!isDpad && added) {
-                        combo.add(slice)
-                    }
-                    if (added) {
-                        activeSlices.clear()
-                        activeSlices.addAll(combo)
-                        dispatch(combo.toList())
-                    }
+                    combo.clear()
+                    combo.addAll(nowPressed)
+                    activeSlices.clear()
+                    activeSlices.addAll(combo)
+                    dispatch(combo.toList())
                 }
 
                 isTouching = false
                 letGo = false
-                flickOutPress.touchAt = null
-                flickOutPress.reached = false
+                edgePress.touchAt = null
+                edgePress.reached = false
                 detector?.let { flickSpeed?.invoke(it.measured) }
                 val duration = nowMs() - downMs
                 // A quick tap that never left the deadzone sends nothing: it may be the first half of a double tap
                 doubleTap.onUp(isSecondTap, downMs, stayedStill = combo.isEmpty()) { dispatch(pressed) }
-                if (flickedOutOnRelease && flickOut?.shouldSuppress(toggle) == true) {
-                    // Only the flick out fires, not the pad's own flick
+                if (firedOnRelease && edge?.shouldSuppress(toggle) == true) {
+                    // Only the edge action fires, not the pad's own flick
                     combo.clear()
                 }
                 if (config.holdsOnLift(detector?.out == true) && !isSecondTap && combo.isNotEmpty()) {
-                    // Toggle, or a flick out that holds: what the slide pressed stays pressed (and lit) for a while
+                    // Toggle, or edge actions that hold: what the slide pressed stays pressed (and lit) for a while
                     latched = combo.toList()
                     dispatch(latched)
                     activeSlices.clear()
@@ -629,7 +636,7 @@ fun AnalogStickWidget(
     config: WidgetConfig,
     size: Dp,
     enabled: Boolean,
-    flickOutPress: FlickOutPress,
+    edgePress: EdgePress,
     modifier: Modifier = Modifier,
     activeState: AggregatedGamepadState = AggregatedGamepadState(),
     onContribution: (WidgetInputContribution) -> Unit
@@ -638,7 +645,7 @@ fun AnalogStickWidget(
     val sizePx = with(density) { size.toPx() }
     val rest = Offset(sizePx / 2f, sizePx / 2f)
     val nubRadius = sizePx * STICK_NUB_RATIO
-    val maxRadius = flickOutLimit(config, sizePx, sizePx)
+    val maxRadius = edgeLimit(config, sizePx, sizePx)
     val deadzonePx = config.deadzone * maxRadius
     val isGlide = config.mode == TouchInputMode.GLIDE
     val isLeft = config.stickSide == StickSide.LEFT
@@ -657,7 +664,7 @@ fun AnalogStickWidget(
     var thumb by remember(config.id) { mutableStateOf(Offset.Zero) }
     var value by remember(config.id) { mutableStateOf(Offset.Zero) }
     var isTouching by remember(config.id) { mutableStateOf(false) }
-    val flickOut = config.activeFlickOut
+    val edge = config.activeEdge
     // Overshot without toggle: the stick lets go while past the edge
     var letGo by remember(config.id) { mutableStateOf(false) }
     val flickSpeed by rememberUpdatedState(LocalFlickSpeed.current)
@@ -672,7 +679,7 @@ fun AnalogStickWidget(
         if (isLeft) {
             stick = touch.copy(lx = sent.x, ly = sent.y)
         }
-        onContribution(stick.plus(doubleTapAction, doubleTap.held).plus(flickOutPress.action, true).copy(reached = flickOutPress.reached))
+        onContribution(stick.plus(doubleTapAction, doubleTap.held).plus(edgePress.action, true).copy(reached = edgePress.reached))
     }
 
     LaunchedEffect(enabled, toggle) {
@@ -682,22 +689,22 @@ fun AnalogStickWidget(
             value = Offset.Zero
             letGo = false
             doubleTap.reset()
-            flickOutPress.reset()
+            edgePress.reset()
             onContribution(WidgetInputContribution())
         }
     }
 
-    val gestureModifier = if (!enabled) Modifier else Modifier.pointerInput(config.id, sizePx, isGlide, deadzonePx, doubleTapAction, isLeft, config.curve, config.curveReach, config.curveExponent, toggle, config.toggleTimeout, flickOut) {
+    val gestureModifier = if (!enabled) Modifier else Modifier.pointerInput(config.id, sizePx, isGlide, deadzonePx, doubleTapAction, isLeft, config.curve, config.curveReach, config.curveExponent, toggle, config.toggleTimeout, edge) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             val downMs = nowMs()
             holdTimeout.cancel()
-            val detector = flickOut?.let { FlickOutDetector(maxRadius, it) }
-            var flickedOutOnRelease = false
+            val detector = edge?.let { EdgeDetector(maxRadius, it) }
+            var firedOnRelease = false
 
-            fun flickOut(section: Int?) {
+            fun edge(section: Int?) {
                 section ?: return
-                flickOutPress.fire(flickOut!!, section) { emit() }
+                edgePress.fire(edge!!, section) { emit() }
             }
             val dragThreshold = maxOf(10f, viewConfiguration.touchSlop)
             var stayedStill = true
@@ -706,7 +713,7 @@ fun AnalogStickWidget(
                 pivot = down.position
             }
             isTouching = true
-            flickOutPress.touchAt = pivot.takeIf { flickOut != null }
+            edgePress.touchAt = pivot.takeIf { edge != null }
             val isSecondTap = doubleTapAction != null && doubleTap.onDown(downMs)
 
             fun follow(position: Offset) {
@@ -725,8 +732,8 @@ fun AnalogStickWidget(
                     val pushed = thumb.getDistance() / maxRadius
                     value = thumb / thumb.getDistance() * config.analogOutput(pushed)
                 }
-                letGo = flickOut?.shouldSuppress(toggle) == true && detector?.out == true
-                flickOutPress.reached = detector?.reached == true
+                letGo = edge?.shouldSuppress(toggle) == true && detector?.out == true
+                edgePress.reached = detector?.reached == true
                 emit()
             }
 
@@ -737,20 +744,20 @@ fun AnalogStickWidget(
                 val delta = ptr.position - pivot
                 if (!ptr.pressed) {
                     val section = detector?.release(nowMs(), delta.x, delta.y)
-                    flickedOutOnRelease = section != null
-                    flickOut(section)
+                    firedOnRelease = section != null
+                    edge(section)
                     break
                 }
-                detector?.let { flickOut(it.move(nowMs(), delta.x, delta.y)) }
+                detector?.let { edge(it.move(nowMs(), delta.x, delta.y)) }
                 follow(ptr.position)
             }
             isTouching = false
             letGo = false
-            flickOutPress.touchAt = null
-            flickOutPress.reached = false
+            edgePress.touchAt = null
+            edgePress.reached = false
             thumb = Offset.Zero
             detector?.let { flickSpeed?.invoke(it.measured) }
-            // Toggle, or a flick out that holds: the stick stays tilted where it was left for a while; a quick tap
+            // Toggle, or edge actions that hold: the stick stays tilted where it was left for a while; a quick tap
             // just releases it
             val quickTap = stayedStill && nowMs() - downMs < 250
             if (!config.holdsOnLift(detector?.out == true) || quickTap) {
@@ -835,7 +842,7 @@ fun TwoWaySliderWidget(
     width: Dp,
     height: Dp,
     enabled: Boolean,
-    flickOutPress: FlickOutPress,
+    edgePress: EdgePress,
     modifier: Modifier = Modifier,
     activeState: AggregatedGamepadState = AggregatedGamepadState(),
     onContribution: (WidgetInputContribution) -> Unit
@@ -871,11 +878,11 @@ fun TwoWaySliderWidget(
     var latched by remember(config.id) { mutableStateOf(emptyList<Int>()) }
     val toggle = config.toggle
     val holdTimeout = rememberHoldTimeout(config.id)
-    val flickOut = config.activeFlickOut
+    val edge = config.activeEdge
     // Overshot without toggle: the slider lets go of its ends while past them
     var letGo by remember(config.id) { mutableStateOf(false) }
     val flickSpeed by rememberUpdatedState(LocalFlickSpeed.current)
-    // How far to slide for a trigger to pull all the way, past the deadzone; beyond that it flicks out
+    // How far to slide for a trigger to pull all the way, past the deadzone; beyond that are its edge actions
     val pullRange = sliderPullRange(lengthPx)
 
     fun isAnalog(action: Action): Boolean = action.input?.isLeftTrigger == true || action.input?.isRightTrigger == true
@@ -892,7 +899,7 @@ fun TwoWaySliderWidget(
         if (letGo) {
             sent = WidgetInputContribution()
         }
-        onContribution(sent.plus(doubleTapAction, doubleTap.held).plus(flickOutPress.action, true).copy(reached = flickOutPress.reached))
+        onContribution(sent.plus(doubleTapAction, doubleTap.held).plus(edgePress.action, true).copy(reached = edgePress.reached))
     }
 
     LaunchedEffect(enabled, config.mode, config.buttons, vertical) {
@@ -905,7 +912,7 @@ fun TwoWaySliderWidget(
             letGo = false
             relativeTrail.clear()
             doubleTap.reset()
-            flickOutPress.reset()
+            edgePress.reset()
             onContribution(WidgetInputContribution())
         }
     }
@@ -914,19 +921,19 @@ fun TwoWaySliderWidget(
     val textMeasurer = rememberTextMeasurer()
 
     val gestureModifier = if (!enabled) Modifier else if (isGlide) {
-        Modifier.pointerInput(config.id, config.buttons, widthPx, heightPx, vertical, deadzonePx, doubleTapAction, toggle, config.curve, config.curveReach, config.curveExponent, config.toggleTimeout, flickOut) {
+        Modifier.pointerInput(config.id, config.buttons, widthPx, heightPx, vertical, deadzonePx, doubleTapAction, toggle, config.curve, config.curveReach, config.curveExponent, config.toggleTimeout, edge) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val origin = down.position
                 val downMs = nowMs()
                 holdTimeout.cancel()
-                val detector = flickOut?.let { FlickOutDetector(flickOutLimit(config, widthPx, heightPx), it) }
+                val detector = edge?.let { EdgeDetector(edgeLimit(config, widthPx, heightPx), it) }
                 detector?.move(nowMs(), 0f, 0f)
-                var flickedOutOnRelease = false
+                var firedOnRelease = false
 
-                fun flickOut(section: Int?) {
+                fun edge(section: Int?) {
                     section ?: return
-                    flickOutPress.fire(flickOut!!, section) { emit(lowSent, highSent) }
+                    edgePress.fire(edge!!, section) { emit(lowSent, highSent) }
                 }
 
                 // Only sliding along the slider counts toward its ends
@@ -939,7 +946,7 @@ fun TwoWaySliderWidget(
                 val isSecondTap = doubleTapAction != null && doubleTap.onDown(downMs)
                 pivot = origin
                 isTouching = true
-                flickOutPress.touchAt = origin.takeIf { flickOut != null }
+                edgePress.touchAt = origin.takeIf { edge != null }
                 clearHighlightJob?.cancel()
                 light(0f, 0f)
                 relativeTrail.clear()
@@ -972,16 +979,16 @@ fun TwoWaySliderWidget(
                     val toEnd = alongOnly(moved)
                     if (!ptr.pressed) {
                         val section = detector?.release(nowMs(), toEnd.x, toEnd.y)
-                        flickedOutOnRelease = section != null
-                        flickOut(section)
+                        firedOnRelease = section != null
+                        edge(section)
                         break
                     }
-                    detector?.let { flickOut(it.move(nowMs(), toEnd.x, toEnd.y)) }
-                    val nextLetGo = flickOut?.shouldSuppress(toggle) == true && detector?.out == true
+                    detector?.let { edge(it.move(nowMs(), toEnd.x, toEnd.y)) }
+                    val nextLetGo = edge?.shouldSuppress(toggle) == true && detector?.out == true
                     val reached = detector?.reached == true
-                    if (nextLetGo != letGo || reached != flickOutPress.reached) {
+                    if (nextLetGo != letGo || reached != edgePress.reached) {
                         letGo = nextLetGo
-                        flickOutPress.reached = reached
+                        edgePress.reached = reached
                         emit(lowSent, highSent)
                     }
                     relativeTrail.add(moved)
@@ -1001,17 +1008,17 @@ fun TwoWaySliderWidget(
 
                 isTouching = false
                 letGo = false
-                flickOutPress.touchAt = null
-                flickOutPress.reached = false
+                edgePress.touchAt = null
+                edgePress.reached = false
                 detector?.let { flickSpeed?.invoke(it.measured) }
                 doubleTap.onUp(isSecondTap, downMs, stayedStill) { emit(lowSent, highSent) }
-                if (flickedOutOnRelease && flickOut?.shouldSuppress(toggle) == true) {
-                    // Only the flick out fires, not the slider's own flick
+                if (firedOnRelease && edge?.shouldSuppress(toggle) == true) {
+                    // Only the edge action fires, not the slider's own flick
                     peakLow = 0f
                     peakHigh = 0f
                 }
                 if (config.holdsOnLift(detector?.out == true) && !isSecondTap && (lowSent > 0f || highSent > 0f)) {
-                    // Toggle, or a flick out that holds: the last values (a trigger's %) stay held, and lit, for a while
+                    // Toggle, or edge actions that hold: the last values (a trigger's %) stay held, and lit, for a while
                     latched = listOfNotNull(0.takeIf { lowSent > 0f }, 1.takeIf { highSent > 0f })
                     holdTimeout.start(config.holdSeconds()) {
                         latched = emptyList()

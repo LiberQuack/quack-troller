@@ -48,6 +48,28 @@ object PadSlices {
         return directions.filter { buttons.getOrNull(it) != null }
     }
 
+    /**
+     * Glide: the path of slices a slide pressed. Sliding onto a new slice adds it; sliding back onto one already on
+     * the path releases the ones after it.
+     */
+    fun slid(path: List<Int>, slice: Int): List<Int> {
+        val at = path.indexOf(slice)
+        if (at < 0) {
+            return path + slice
+        }
+        return path.take(at + 1)
+    }
+
+    /** What a D-pad's glide path presses: its last direction, and the one before when it's a neighbour */
+    fun dpadPressed(path: List<Int>): List<Int> {
+        val last = path.lastOrNull() ?: return emptyList()
+        val before = path.getOrNull(path.size - 2)
+        if (before == null || (before + 2) % 4 == last) {
+            return listOf(last)
+        }
+        return listOf(before, last)
+    }
+
     /** Adds a D-pad direction: never two opposite ones, at most two at once. False if it was already pressed */
     fun addDpadDirection(pressed: MutableList<Int>, direction: Int): Boolean {
         if (direction in pressed) {
